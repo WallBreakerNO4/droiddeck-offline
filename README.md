@@ -4,7 +4,7 @@
 
 把官方 DroidDeck 固定版本打成可重复构建的离线 APK：首次运行不依赖 DroidDeck 下载站，直接复用上游的初始化、安装与校验流程，从 APK 内安装 Linux rootfs、DroidDeck-Proton 和 ARM64 Steam 客户端必需包。Steam 自身仍可正常联网登录、更新与下载游戏；APK 不包含 Steam 账号数据，也不包含 KDE/桌面包。
 
-本仓库只包含流水线、补丁、固定清单和测试；**不提交、不发布任何含 Steam 的产物、明文中间文件或凭据**。发布目标必须是另一个已确认私有的仓库，配置缺失或目标仓库不是私有时一律安全失败。
+本仓库只包含流水线、补丁、固定清单和测试；**不提交含 Steam 的产物、明文中间文件或凭据**。Release 直接创建在当前私有仓库，工作流只使用 `github.repository` 与内置 `github.token`，不需要跨仓库目标、确认变量或额外 PAT。没有签名密钥时，经过完整校验的 unsigned APK 只作为明确标注的预发布交付，不冒充可安装正式包。
 
 ## 固定版本与产物
 
@@ -50,7 +50,7 @@ config/pinned.json        固定上游版本、资源 URL/SHA-256/大小、Steam
 config/channels.json      三个通道的包名、环境名、签名 secret 前缀、保留数量
 patches/*.patch           针对上游源码的统一 diff（已按序应用到固定 commit）
 src/droiddeck_offline/    配置、Steam 清单解析、资源获取校验、源码导出/打补丁、
-                          离线 assets 暂存、构建器封装、APK 检查、隔离签名、私有发布、watch 规划、CLI
+                          离线 assets 暂存、构建器封装、APK 检查、隔离签名、当前仓库发布、watch 规划、CLI
 scripts/run_isolated_build.sh  在无凭据的一次性容器内执行构建
 docker/Dockerfile.build   非 root 构建容器模板（Android SDK/NDK、交叉工具链、clang-18/lld-18、共享 /opt/rust 与 /opt/uv，无宿主 docker socket）
 .github/workflows/        ci.yml（测试/上游集成）、offline-release.yml（每 6 小时 watch 与发布）
@@ -126,46 +126,35 @@ uv run --locked ddoffline inspect \
 - 签名 APK 必须通过 `apksigner verify --min-sdk-version 26`，且只有一个预期 SHA-256 签名证书；
 - 同一完整检查在 `ddoffline sign` 加载签名密钥/签名前以及 `ddoffline publish` 创建 release 前都会强制执行，规划元数据通过 `--version/--version-code/--commit/--tag/--upstream-tag/--pr` 传入。
 
-## 签名与私有发布配置
+## 签名与当前仓库发布
 
-### 1. 私有目标仓库
+### 无前置仓库配置
 
-在 GitHub 上**由你自行创建**一个与源码仓库分开的私有仓库（本仓库的自动化不会创建远端资源），然后配置：
+- Release 目标固定为 `github.repository`，API 与 `gh` 只使用内置 `github.token`。`watch` 仅有 `contents: read`，`publish` 仅有 `contents: write`；规划和发布前都会确认当前仓库仍为私有，公开仓库会安全失败。
+- 本地使用相同入口时设置 `GITHUB_REPOSITORY=owner/repo`，并用 `GH_TOKEN`（或次优先级 `GITHUB_TOKEN`）提供当前仓库凭据。旧的跨仓库目标、确认变量和专用 release token 不再读取。
+- 每次发布 job 都直接从 [`docker/Dockerfile.build`](docker/Dockerfile.build) 构建本次运行专用的本地镜像，不拉取预置私有镜像、不推送镜像，也不需要 registry 凭据。
+- 可选的 `DDOFFLINE_SIGNER_SHA256` 用于强制比对通道签名证书 SHA-256。
 
-Repository variables：
+### 可选正式签名与 unsigned 预发布
 
-| 名称 | 示例 | 说明 |
-| --- | --- | --- |
-| `DDOFFLINE_RELEASE_REPO` | `owner/droiddeck-offline-releases` | 单独的目标仓库 |
-| `DDOFFLINE_RELEASE_CONFIRM` | `private:owner/droiddeck-offline-releases` | 必须精确等于 `private:<repo>` |
-| `DDOFFLINE_BUILDER_IMAGE` | `ghcr.io/owner/droiddeck-offline-builder:sha` | 可信构建容器镜像，由 [`docker/Dockerfile.build`](docker/Dockerfile.build) 构建 |
-| `DDOFFLINE_BUILD_COMMAND` | 可选，默认 `bash tools/build_local.sh` | 容器内构建命令 |
-| `DDOFFLINE_SIGNER_SHA256` | 可选，各通道预期签名证书 SHA-256 | 配置后签名阶段强制比对 |
+三个环境 `offline-stable`、`offline-preview`、`offline-tests` 可以分别配置**不同**的签名 secret：
 
-Repository / 发布环境 secret：
+- `DDOFFLINE_SIGNING_KEYSTORE_B64`（PKCS12 base64）
+- `DDOFFLINE_SIGNING_KEYSTORE_PASSWORD`
+- `DDOFFLINE_SIGNING_KEY_ALIAS`
+- `DDOFFLINE_SIGNING_KEY_PASSWORD`
 
-- `DDOFFLINE_RELEASE_TOKEN`：仅对私有目标仓库有 `contents: write` 的细粒度 token（用于 watch 读 release 列表以及发布；绝不能指向源码仓库写入）。watch 作业额外使用 GitHub 自动生成的只读 `github.token`（`DROIDDECK_OFFLINE_SOURCE_TOKEN`）读取公开的 DroidDeck PR 信息；该 token 不会传入构建容器或签名步骤。
-- 三个环境 `offline-stable`、`offline-preview`、`offline-tests` 各自配置**不同**的签名 secret：
-  - `DDOFFLINE_SIGNING_KEYSTORE_B64`（PKCS12 base64）
-  - `DDOFFLINE_SIGNING_KEYSTORE_PASSWORD`
-  - `DDOFFLINE_SIGNING_KEY_ALIAS`
-  - `DDOFFLINE_SIGNING_KEY_PASSWORD`
-  - `DDOFFLINE_RELEASE_TOKEN`
-- **人工审批**：在 `offline-tests` 环境启用 Required reviewers（并可限制仅维护者批准）。`tests` 的 PR 构建只通过 `workflow_dispatch` 的 `pr` 输入触发，并且整个发布 job 受该环境保护；构建步骤本身不接收任何 secret。
-- 建议为三个环境分别生成独立密钥（例如用 `keytool -genkeypair -keystore <channel>.p12 -storetype PKCS12 -alias <channel> ...`），每个环境只保存自己的密钥；发布模块还会读取既有 release 备注中的 `offline-signer:`（分页读取全部历史，不只第一页），若发现同一签名指纹被另一个通道使用会拒绝发布。发布 job 使用 `concurrency: group: offline-publish` 串行化各通道（含同一矩阵内的并发首发），发布入口另有本地线程+文件锁，避免首发的证书隔离检查竞态。
+四项全部存在时，工作流执行原有正式签名流程：签名前检查 unsigned APK，使用隔离密钥完成 `zipalign`/`apksigner sign`，再要求 `apksigner verify` 和唯一预期证书通过，正式 stable 不作为预发布。四项全部缺失时，不跳过构建或检查，而是交付已通过可信清单、全部资源摘要、包名、版本和元数据校验的 **unsigned APK**；Release 强制为 prerelease、`latest=false`，标题、备注、`release-meta.json` 均明确标记 unsigned，且不提供直接安装指引。只配置部分密钥会失败，不会静默降级为 unsigned。
 
-### 2. GitHub Actions 工作流
+`tests` 环境可单独启用 Required reviewers；构建容器始终不接收签名或发布凭据。发布模块分页检查既有 Release 的 `offline-signer:`，拒绝跨通道复用签名证书；发布 job 和本地发布入口均串行化，避免首发检查竞态。
 
-- [`offline-release.yml`](.github/workflows/offline-release.yml)：
-  - `schedule: cron "0 */6 * * *"` 每 6 小时检查官方 `catalog.json` 的稳定版与预览版；`workflow_dispatch.inputs.pr` 手动指定开放 PR。
-  - `watch` 作业分页读取私有目标仓库全部 release 历史，用于去重（相同 commit/标签跳过）、保留数量计算与签名指纹检查；限制预览 UTC 每日最多一次、未知或配置缺失时失败；输出含真实 `version/version_code/tag/commit/upstream_tag/pr` 的 JSON matrix。手动指定 PR 时只规划该 tests 构建，不把 preview/stable 一并排入（包括历史为空时）。
-  - `publish` 作业按通道使用独立环境，并串行执行；先在**一次性 Docker 容器**内构建（只挂载只读仓库与临时 work/cache/out 目录，不传递任何 secret、不挂载宿主 docker socket，容器代码来自 `DDOFFLINE_BUILDER_IMAGE`），随后在干净主机步骤只运行本仓库可信的 `ddoffline sign` 与 `ddoffline publish`，不执行任何上游代码。
-  - 签名前先做完整可信清单/资源校验；发布前再次确认目标仓库 `private: true` 且 `visibility != public`、目标不等于源码仓库、配置确认值匹配、APK/清单/规划元数据一致、APK 已由正确通道密钥签名、同通道标签不存在（不覆盖）、签名指纹未被其它通道使用。
-  - 发布后按通道保留最新 7 个 preview、3 个 tests；stable 不自动删除；不相关标签不动；签名隔离与保留检查都遍历分页读取的全部历史。
-  - 工作流不使用 `actions/upload-artifact`、`download-artifact`、`actions/cache`、`pull_request_target`，也不在源码仓库创建 release；临时明文构建目录在结束时删除。
-  - 签名前/发布前的 APK 校验、构建/签名/发布参数中的版本元数据一致性、发布说明中的真实 tag/版本/`versionCode`/commit/SHA 均由回归测试覆盖。
+### GitHub Actions 工作流
 
-本地/工作流都不需要也不允许把 Steam 产物、中间构建目录、缓存或密钥放进源码仓库；`.gitignore` 已忽略相关路径和密钥扩展名。
+- `schedule: cron "0 */6 * * *"` 每 6 小时检查官方 `catalog.json` 的稳定版与预览版；手动触发默认只构建 `config/pinned.json` 固定的 stable，传入 `pr` 时只构建指定开放 PR 的 tests 变体。
+- `watch` 分页读取当前仓库 Release 历史进行 commit/tag 去重，输出真实 `version/version_code/tag/commit/upstream_tag/pr` 的 matrix；preview 保持 UTC 每日最多一次。
+- `publish` 先用本地构建的一次性 Docker 容器执行真实上游构建和 `ddoffline inspect`，只挂载只读仓库与临时 work/cache/out 目录，不传递 token、签名密钥或宿主 Docker socket。随后主机步骤只运行本仓库的签名/发布 CLI，不执行上游代码。
+- 发布前再次确认当前仓库私有，并检查 APK、清单、规划元数据、签名状态和重复标签。发布后保留最新 7 个 preview、3 个 tests，stable 不自动删除，不相关标签不动。
+- 工作流不使用 artifact/cache 中转或 `pull_request_target`；临时明文构建目录在结束时删除。`.gitignore` 与 `.dockerignore` 排除产物、中间目录、缓存和密钥文件。
 
 ## 已知限制与验收
 
@@ -181,15 +170,15 @@ Repository / 发布环境 secret：
 
 限制/缺口（按实际配置补齐）：
 
-- 完整 APK 构建继承上游重工具链（Docker、NDK、Rust/Go、MinGW 等）；CI 构建容器需你自行用 `docker/Dockerfile.build` 构建并推送到 `DDOFFLINE_BUILDER_IMAGE`，本仓库不创建远端镜像。没有配置该变量时本地构建脚本/工作流会安全失败，不会把不受信任的 PR 代码放到宿主执行。本地完整构建已验证 stable 基准的 unsigned APK；preview/tests 变体的完整打包逻辑由单元与工作流测试覆盖，尚未逐通道实际打包，也未进行真机安装验收。
+- 完整 APK 构建继承上游重工具链（Docker、NDK、Rust/Go、MinGW 等）；Actions 每次从 `docker/Dockerfile.build` 构建本地镜像，因此首次运行需要较长构建时间和足够磁盘，但不创建或推送远端镜像。本地完整构建已验证 stable 基准的 unsigned APK；preview/tests 变体的完整打包逻辑由单元与工作流测试覆盖，尚未逐通道实际打包，也未进行真机安装验收。
 - 离线 Steam 包固定为 `steamdeck_publicbeta` build `1793740892`，暂时不随线上频道自动更新；更新需刷新 `config/pinned.json` 并重新验证。Steam 正常联网登录本身需要设备联网。
 - 不包含 Steam 账号、`userdata`、KDE/桌面或可选商店包；Steam 首次运行后仍会按既有机制联网更新客户端/游戏。
 - 首次运行需要约 6–8 GB 可用空间（APK 本地约 1.2 GB + 临时校验复制 + 解压后的 rootfs/Proton/Steam）。失败时保留上游的 `.new/.old` 恢复与标记语义。
-- 目标私有仓库、三项签名密钥与 required reviewers 需要按上面的配置手动创建；在本仓库之外未创建任何远端资源，也未执行真实发布/签名验证（缺少密钥与私有仓库配置）。
+- 正式签名仍需由使用者在对应通道环境配置四项签名密钥；`offline-tests` 的人工审批也是可选的环境保护配置。未配置签名密钥时只交付 unsigned 预发布，不代表已完成正式签名或真机安装验收。
 - 上游未来版本若改动补丁上下文，`ddoffline build` 会在打补丁阶段明确失败，需要更新 `patches/` 后重跑集成测试。
 
 ## 许可与来源
 
 - 上游 [Droid-Deck/DroidDeck](https://github.com/Droid-Deck/DroidDeck) 为 GPL-3.0；本仓库的源码补丁按同一许可提供，不包含上游源码或第三方二进制。
 - Steam 客户端包由 Valve CDN 下载并仅在构建/安装时校验，不提交进源码仓库；Steam、Proton 属于 Valve Corporation，本项目与 Valve 无关联。
-- 本仓库不创建或修改任何远端仓库、release、镜像或密钥；`DDOFFLINE_RELEASE_REPO` 指向的私有仓库与所有签名密钥由使用者自行配置和保管。
+- 工作流只在当前私有仓库创建 Release 和本次运行使用的本地构建镜像；不创建新仓库、不修改仓库可见性、不接入外部服务，也不输出签名密钥。签名密钥由使用者自行配置和保管。

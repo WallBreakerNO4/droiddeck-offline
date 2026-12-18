@@ -1,6 +1,5 @@
 {
   "schema": 1,
-  "source_repo": "WallBreakerNO4/droiddeck-offline",
   "channels": {
     "stable": {
       "package": "com.droiddeck.offline",

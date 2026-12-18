@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -49,10 +50,37 @@ def test_watch_dry_run_from_local_inputs(capsys: pytest.CaptureFixture[str], tmp
     assert actions == []
 
 
-def test_watch_safety_error_without_release_config(capsys: pytest.CaptureFixture[str]) -> None:
-    rc = cli.main(["watch", "--now", "2026-12-17T12:00:00Z"])
+def test_watch_requires_current_repo_and_builtin_token(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    rc = cli.main(["watch", "--stable", "--now", "2026-12-17T12:00:00Z"])
     assert rc == 2
-    assert "DROIDDECK_OFFLINE_RELEASE" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert "GITHUB_REPOSITORY" in message and "GH_TOKEN" in message
+    assert "DROIDDECK_OFFLINE_RELEASE" not in message
+
+
+def test_watch_stable_uses_pin_without_catalog_and_deduplicates_current_release(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    releases_path = tmp_path / "releases.json"
+    releases_path.write_text("[]", encoding="utf-8")
+    assert cli.main([
+        "watch", "--stable", "--releases-file", str(releases_path), "--now", "2026-12-18T12:00:00Z",
+    ]) == 0
+    actions = json.loads(capsys.readouterr().out)
+    assert len(actions) == 1
+    action = actions[0]
+    assert action["channel"] == "stable"
+    assert action["commit"] == "2934f5b96a007afd4184a5e9f746e4599c1a9ca9"
+    assert action["tag"] == "offline-stable-0.8.0085-2934f5b96a00"
+    assert action["version"] == "0.8.0085" and action["version_code"] == 22
+    releases_path.write_text(json.dumps([{"tagName": action["tag"]}]), encoding="utf-8")
+    assert cli.main(["watch", "--stable", "--releases-file", str(releases_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == []
 
 
 def test_watch_local_manual_pr_plans_only_tests_with_planned_metadata(
@@ -98,8 +126,7 @@ def test_sign_and_publish_inspect_before_loading_secrets_or_publishing(
 ) -> None:
     bad = tmp_path / "bad.apk"
     bad.write_bytes(b"not an apk")
-    for name in ("DROIDDECK_OFFLINE_RELEASE_REPO", "DROIDDECK_OFFLINE_RELEASE_CONFIRM",
-                 "DROIDDECK_OFFLINE_RELEASE_TOKEN", "DDOFFLINE_PREVIEW_KEYSTORE_B64",
+    for name in ("GITHUB_REPOSITORY", "GH_TOKEN", "GITHUB_TOKEN", "DDOFFLINE_PREVIEW_KEYSTORE_B64",
                  "DDOFFLINE_PREVIEW_KEYSTORE_PASSWORD", "DDOFFLINE_PREVIEW_KEY_ALIAS",
                  "DDOFFLINE_PREVIEW_KEY_PASSWORD"):
         monkeypatch.delenv(name, raising=False)
@@ -123,3 +150,66 @@ def test_sign_and_publish_inspect_before_loading_secrets_or_publishing(
     assert rc == 1
     assert "not a valid APK/ZIP" in capsys.readouterr().err
     assert calls == []
+
+
+def test_publish_requires_explicit_signed_or_unsigned_mode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"apk")
+    base = [
+        "publish", "--channel", "stable", "--apk", str(apk),
+        "--tag", "offline-stable-0.8.0085-2934f5b96a00", "--commit", "2934f5b96a007afd4184a5e9f746e4599c1a9ca9",
+        "--out-dir", str(tmp_path / "out"),
+    ]
+    assert cli.main(base) == 2
+    assert "signed publishing requires --signer-sha256" in capsys.readouterr().err
+    assert cli.main([*base, "--signer-sha256", "a" * 64, "--allow-unsigned"]) == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
+def test_publish_unsigned_validates_contents_and_marks_prerelease_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from droiddeck_offline.apk import ApkReport
+    from droiddeck_offline.release import ReleaseTarget
+
+    apk = tmp_path / "app-release-unsigned.apk"
+    apk.write_bytes(b"validated unsigned apk")
+    report = ApkReport(
+        package_name="com.droiddeck.offline",
+        version_code=22,
+        version_name="0.8.0085",
+        signer_sha256=(),
+        manifest={},
+        manifest_sha256="1" * 64,
+        apk_sha256="2" * 64,
+        apk_size=apk.stat().st_size,
+    )
+    inspected: dict[str, Any] = {}
+
+    def fake_inspect(*args: object, **kwargs: object) -> ApkReport:
+        inspected.update(kwargs)
+        return report
+
+    published: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "inspect_apk", fake_inspect)
+    monkeypatch.setattr(cli, "_target", lambda: ReleaseTarget(repo="WallBreakerNO4/droiddeck-offline", token="token"))
+    monkeypatch.setattr(cli, "_gh_api", lambda token: (lambda path: {"private": True, "visibility": "private"}))
+    monkeypatch.setattr(cli, "verify_private_repo", lambda repo, api: {"private": True})
+    monkeypatch.setattr(cli, "publish_release", lambda target, **kwargs: published.update(kwargs))
+    monkeypatch.setattr(cli, "prune_releases", lambda *args, **kwargs: [])
+    out_dir = tmp_path / "publish"
+    assert cli.main([
+        "publish", "--channel", "stable", "--apk", str(apk), "--allow-unsigned",
+        "--tag", "offline-stable-0.8.0085-2934f5b96a00", "--commit", "2934f5b96a007afd4184a5e9f746e4599c1a9ca9",
+        "--version", "0.8.0085", "--version-code", "22", "--upstream-tag", "0.8.0085",
+        "--out-dir", str(out_dir),
+    ]) == 0
+    assert inspected["require_signed"] is False
+    assert inspected["expected_signer_sha256"] is None
+    assert published["unsigned"] is True and published["signer_sha256"] is None
+    assert "[unsigned prerelease]" in published["title"]
+    notes = (out_dir / "notes.md").read_text(encoding="utf-8")
+    assert "NOT AN INSTALLABLE PRODUCTION RELEASE" in notes
+    meta = json.loads((out_dir / "release-meta.json").read_text(encoding="utf-8"))
+    assert meta["signed"] is False and meta["signer_sha256"] is None
+    assert json.loads(capsys.readouterr().out)["signed"] is False

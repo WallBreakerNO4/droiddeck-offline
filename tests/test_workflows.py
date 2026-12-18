@@ -10,15 +10,17 @@ def _text(name: str) -> str:
     return (WORKFLOWS / name).read_text(encoding="utf-8")
 
 
-def test_watch_runs_every_six_hours_and_supports_manual_pr() -> None:
+def test_watch_runs_every_six_hours_and_manual_defaults_to_pinned_stable() -> None:
     workflow = _text("offline-release.yml")
     assert 'cron: "0 */6 * * *"' in workflow
     assert "workflow_dispatch:" in workflow
+    assert re.search(r"stable:\n\s+description:.*\n\s+type: boolean\n\s+default: true", workflow)
     assert re.search(r"pr:\n\s+description:.*\n\s+required: false", workflow)
+    assert "args+=(--stable)" in workflow
     assert "--pr" in workflow
 
 
-def test_source_repo_never_uploads_artifacts_caches_or_runs_untrusted_pr_target() -> None:
+def test_workflows_avoid_artifact_caches_and_untrusted_pr_target() -> None:
     for path in WORKFLOWS.glob("*.yml"):
         text = path.read_text(encoding="utf-8")
         assert "pull_request_target" not in text, path.name
@@ -35,30 +37,67 @@ def test_all_python_workflows_use_uv_locked_commands() -> None:
         assert "enable-cache: false" in text
 
 
-def test_release_uses_isolated_environment_and_keeps_build_step_secretless() -> None:
+def test_release_uses_current_repo_builtin_token_and_minimum_permissions() -> None:
     text = _text("offline-release.yml")
-    assert "environment: ${{ matrix.environment }}" in text
-    assert "permissions:\n  contents: read" in text
+    assert "permissions: {}" in text
+    watch = text.split("\n  watch:\n", 1)[1].split("\n  publish:\n", 1)[0]
+    publish = text.split("\n  publish:\n", 1)[1]
+    assert "contents: read" in watch
+    assert "contents: write" in publish
+    assert "GITHUB_REPOSITORY: ${{ github.repository }}" in watch
+    assert "GH_TOKEN: ${{ github.token }}" in watch
+    assert "GITHUB_REPOSITORY: ${{ github.repository }}" in publish
+    assert "GH_TOKEN: ${{ github.token }}" in publish
+    for removed in (
+        "DDOFFLINE_RELEASE_REPO",
+        "DDOFFLINE_RELEASE_CONFIRM",
+        "DDOFFLINE_RELEASE_TOKEN",
+        "DROIDDECK_OFFLINE_RELEASE",
+        "DROIDDECK_OFFLINE_SOURCE_TOKEN",
+    ):
+        assert removed not in text
+
+
+def test_release_build_is_secretless_and_builds_local_builder_image() -> None:
+    text = _text("offline-release.yml")
+    image = text.split("- name: Build the disposable builder image", 1)[1]
+    image = image.split("- name: Build inside disposable container without secrets", 1)[0]
+    assert "docker build --file docker/Dockerfile.build" in image
+    assert "secrets." not in image and "github.token" not in image
     build = text.split("- name: Build inside disposable container without secrets", 1)[1]
     build = build.split("- name: Sign APK with the channel's isolated key", 1)[0]
-    assert "secrets." not in build
+    assert "secrets." not in build and "github.token" not in build
     assert "run_isolated_build.sh" in build
+    assert "DDOFFLINE_BUILDER_IMAGE: ddoffline-builder:" in build
+    assert "vars.DDOFFLINE_BUILDER_IMAGE" not in text
+    assert "vars.DDOFFLINE_BUILD_COMMAND" not in text
+
+
+def test_signing_is_optional_only_when_all_keys_are_absent() -> None:
+    text = _text("offline-release.yml")
+    select = text.split("- name: Select signed or unsigned prerelease mode", 1)[1]
+    select = select.split("- name: Build the disposable builder image", 1)[0]
+    assert "count=0" in select and "count=$((count + 1))" in select
+    assert "refusing to fall back to unsigned" in select
+    assert "GH_TOKEN" not in select and "GITHUB_TOKEN" not in select
     sign = text.split("- name: Sign APK with the channel's isolated key", 1)[1]
-    sign = sign.split("- name: Publish to the confirmed private target repository", 1)[0]
+    sign = sign.split("- name: Publish to the current private repository", 1)[0]
+    assert "if: steps.signing.outputs.mode == 'signed'" in sign
     assert "secrets.DDOFFLINE_SIGNING_KEYSTORE_B64" in sign
     for prefix in ("DDOFFLINE_STABLE", "DDOFFLINE_PREVIEW", "DDOFFLINE_TESTS"):
         assert prefix in sign
-    publish = text.split("- name: Publish to the confirmed private target repository", 1)[1]
-    assert "ddoffline" in publish and "publish --channel" in publish
-    assert "DROIDDECK_OFFLINE_RELEASE_CONFIRM" in publish
+    assert "GH_TOKEN" not in sign and "GITHUB_TOKEN" not in sign
+    publish = text.split("- name: Publish to the current private repository", 1)[1]
+    assert '--apk "$apk" --allow-unsigned' in publish
+    assert '--apk "$apk" --signer-sha256 "$signer"' in publish
     assert "rm -rf \"$RUNNER_TEMP/work\"" in text
 
 
 def test_release_publish_job_serializes_matrix_channels_to_prevent_first_release_signer_races() -> None:
     text = _text("offline-release.yml")
     publish = text.split("\n  publish:\n", 1)[1]
-    assert "concurrency:" in publish.split("steps:", 1)[0]
     header = publish.split("steps:", 1)[0]
+    assert "concurrency:" in header
     assert "group: offline-publish" in header
     assert "cancel-in-progress: false" in header
 
@@ -70,12 +109,17 @@ def test_release_workflow_passes_planned_metadata_to_build_sign_and_publish() ->
     assert "UPSTREAM_TAG: ${{ matrix.upstream_tag }}" in build
     assert "--upstream-tag" in build
     sign = text.split("- name: Sign APK with the channel's isolated key", 1)[1]
-    sign = sign.split("- name: Publish to the confirmed private target repository", 1)[0]
-    for env in ("COMMIT: ${{ matrix.commit }}", "VERSION: ${{ matrix.version }}", "VERSION_CODE: ${{ matrix.version_code }}", "UPSTREAM_TAG: ${{ matrix.upstream_tag }}"):
+    sign = sign.split("- name: Publish to the current private repository", 1)[0]
+    for env in (
+        "COMMIT: ${{ matrix.commit }}",
+        "VERSION: ${{ matrix.version }}",
+        "VERSION_CODE: ${{ matrix.version_code }}",
+        "UPSTREAM_TAG: ${{ matrix.upstream_tag }}",
+    ):
         assert env in sign
     for arg in ("--commit", "--tag", "--version", "--version-code", "--upstream-tag"):
         assert arg in sign
-    publish = text.split("- name: Publish to the confirmed private target repository", 1)[1]
+    publish = text.split("- name: Publish to the current private repository", 1)[1]
     assert "UPSTREAM_TAG: ${{ matrix.upstream_tag }}" in publish
     assert "--upstream-tag" in publish and "--version-code" in publish
     script = (ROOT / "scripts" / "run_isolated_build.sh").read_text(encoding="utf-8")
@@ -115,13 +159,13 @@ def test_isolated_build_script_refuses_missing_builder_image_without_leaking_sec
 def test_channels_environment_names_match_workflow_settings() -> None:
     import json
 
-    channels = json.loads((ROOT / "config" / "channels.json").read_text(encoding="utf-8"))["channels"]
+    raw = json.loads((ROOT / "config" / "channels.json").read_text(encoding="utf-8"))
+    assert "source_repo" not in raw
+    channels = raw["channels"]
     assert channels["stable"]["environment"] == "offline-stable"
     assert channels["preview"]["environment"] == "offline-preview"
     assert channels["tests"]["environment"] == "offline-tests"
     assert channels["tests"]["manual_approval"] is True
-    for cfg in channels.values():
-        assert f'"{cfg["environment"]}"' in json.dumps(channels)
 
 
 def test_ci_workflow_runs_patch_and_installer_integration_tests() -> None:

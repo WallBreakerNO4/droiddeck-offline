@@ -24,41 +24,33 @@ from droiddeck_offline.release import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "WallBreakerNO4/droiddeck-offline"
-TARGET = "WallBreakerNO4/droiddeck-offline-releases"
-TOKEN = "ghp_private_release_token_should_not_leak"
+TARGET = SOURCE
+TOKEN = "github_actions_token_should_not_leak"
 
 
 def _env() -> dict[str, str]:
-    return {
-        "DROIDDECK_OFFLINE_RELEASE_REPO": TARGET,
-        "DROIDDECK_OFFLINE_RELEASE_CONFIRM": f"private:{TARGET}",
-        "DROIDDECK_OFFLINE_RELEASE_TOKEN": TOKEN,
-    }
+    return {"GITHUB_REPOSITORY": TARGET, "GH_TOKEN": TOKEN}
 
 
-def test_target_requires_private_confirmation_and_separate_repo() -> None:
-    target = target_from_env(_env(), source_repo=SOURCE)
-    assert target.repo == TARGET and target.source_repo == SOURCE
+def test_target_uses_current_repository_and_builtin_token_only() -> None:
+    env = _env()
+    env.update({
+        "DROIDDECK_OFFLINE_RELEASE_REPO": "someone/else",
+        "DROIDDECK_OFFLINE_RELEASE_CONFIRM": "private:someone/else",
+        "DROIDDECK_OFFLINE_RELEASE_TOKEN": "must-not-be-used",
+    })
+    target = target_from_env(env)
+    assert target.repo == SOURCE
     assert TOKEN not in repr(target)
     for missing in list(_env()):
-        env = _env()
-        env.pop(missing)
+        incomplete = _env()
+        incomplete.pop(missing)
         with pytest.raises(ConfigError):
-            target_from_env(env, source_repo=SOURCE)
-    bad = _env()
-    bad["DROIDDECK_OFFLINE_RELEASE_CONFIRM"] = "private:someone/else"
+            target_from_env(incomplete)
+    fallback = {"GITHUB_REPOSITORY": SOURCE, "GITHUB_TOKEN": TOKEN}
+    assert target_from_env(fallback).repo == SOURCE
     with pytest.raises(ConfigError):
-        target_from_env(bad, source_repo=SOURCE)
-    same = _env()
-    same["DROIDDECK_OFFLINE_RELEASE_REPO"] = SOURCE
-    same["DROIDDECK_OFFLINE_RELEASE_CONFIRM"] = f"private:{SOURCE}"
-    with pytest.raises(ConfigError):
-        target_from_env(same, source_repo=SOURCE)
-    bad_name = _env()
-    bad_name["DROIDDECK_OFFLINE_RELEASE_REPO"] = "not a repo"
-    bad_name["DROIDDECK_OFFLINE_RELEASE_CONFIRM"] = "private:not a repo"
-    with pytest.raises(ConfigError):
-        target_from_env(bad_name, source_repo=SOURCE)
+        target_from_env({"GITHUB_REPOSITORY": "not a repo", "GH_TOKEN": TOKEN})
 
 
 def test_verify_private_repo_requires_confirmed_private_visibility() -> None:
@@ -110,8 +102,8 @@ class FakeGh:
         return subprocess.CompletedProcess(["gh", *args], 0, "https://github.com/target/releases/tag/x\n", "")
 
 
-def test_publish_release_checks_private_target_and_never_targets_source(tmp_path: Path) -> None:
-    target = target_from_env(_env(), source_repo=SOURCE)
+def test_publish_release_checks_current_private_repository(tmp_path: Path) -> None:
+    target = target_from_env(_env())
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"apk")
     notes = tmp_path / "notes.md"
@@ -130,8 +122,7 @@ def test_publish_release_checks_private_target_and_never_targets_source(tmp_path
     assert gh.api_calls[0] == f"repos/{TARGET}"
     args, env = gh.calls[0]
     assert args[:3] == ["gh", "release", "create"]
-    assert "--repo" in args and args[args.index("--repo") + 1] == TARGET
-    assert SOURCE not in args
+    assert "--repo" in args and args[args.index("--repo") + 1] == SOURCE
     assert "--prerelease" in args
     assert env["GH_TOKEN"] == TOKEN
     assert TOKEN not in " ".join(args)
@@ -145,8 +136,31 @@ def test_publish_release_checks_private_target_and_never_targets_source(tmp_path
     assert public.calls == []
 
 
+def test_unsigned_stable_release_is_always_a_non_latest_prerelease(tmp_path: Path) -> None:
+    target = target_from_env(_env())
+    apk = tmp_path / "app-release-unsigned.apk"
+    apk.write_bytes(b"apk")
+    notes = tmp_path / "notes.md"
+    notes.write_text("UNSIGNED", encoding="utf-8")
+    gh = FakeGh(private=True)
+    publish_release(
+        target,
+        tag="offline-stable-0.8.0085-2934f5b96a00",
+        title="DroidDeck Offline stable [unsigned prerelease]",
+        notes_file=notes,
+        files=[apk],
+        channel=Channel.STABLE,
+        api=gh.api,
+        runner=gh.run,
+        unsigned=True,
+    )
+    args, _ = gh.calls[0]
+    assert "--prerelease" in args
+    assert "--latest=false" in args
+
+
 def test_publish_refuses_existing_tag_without_overwrite(tmp_path: Path) -> None:
-    target = target_from_env(_env(), source_repo=SOURCE)
+    target = target_from_env(_env())
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"apk")
     notes = tmp_path / "notes.md"
@@ -244,7 +258,7 @@ def test_list_releases_stops_when_a_page_repeats_to_avoid_infinite_pagination() 
 
 
 def test_publish_refuses_existing_tag_and_signer_conflict_found_on_later_pages(tmp_path: Path) -> None:
-    target = target_from_env(_env(), source_repo=SOURCE)
+    target = target_from_env(_env())
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"apk")
     notes = tmp_path / "notes.md"
@@ -275,7 +289,7 @@ def test_publish_refuses_existing_tag_and_signer_conflict_found_on_later_pages(t
 
 def test_prune_releases_plans_retention_from_paginated_history() -> None:
     channels = load_channels(ROOT / "config" / "channels.json")
-    target = target_from_env(_env(), source_repo=SOURCE)
+    target = target_from_env(_env())
     previews: list[dict[str, object]] = [
         {"tagName": f"offline-preview-202612{d:02d}-aaaaaaaaaaaa", "publishedAt": f"2026-12-{d:02d}T00:00:00Z"}
         for d in range(1, 9)
@@ -285,7 +299,7 @@ def test_prune_releases_plans_retention_from_paginated_history() -> None:
 
 
 def test_publish_release_serializes_concurrent_first_releases_with_same_signer(tmp_path: Path) -> None:
-    target = target_from_env(_env(), source_repo=SOURCE)
+    target = target_from_env(_env())
     notes = tmp_path / "notes.md"
     notes.write_text("notes\n", encoding="utf-8")
     apk = tmp_path / "app.apk"
@@ -370,4 +384,29 @@ def test_release_metadata_and_notes_contain_no_secrets_or_paths(tmp_path: Path) 
     assert "`pr-12`" in notes and "version code 41" in notes
     assert "`" + "d" * 40 + "`" in notes
     encoded = json.dumps(meta)
+    assert meta["signed"] is True
     assert TOKEN not in encoded and "keystore" not in encoded.lower() and "/home/" not in encoded and "password" not in encoded.lower()
+
+
+def test_unsigned_metadata_and_notes_cannot_look_installable() -> None:
+    meta = make_release_metadata(
+        channel=Channel.STABLE,
+        package="com.droiddeck.offline",
+        commit="2934f5b96a007afd4184a5e9f746e4599c1a9ca9",
+        tag="offline-stable-0.8.0085-2934f5b96a00",
+        upstream_tag="0.8.0085",
+        upstream_version="0.8.0085",
+        apk_sha256="e" * 64,
+        apk_size=123,
+        signer_sha256=None,
+        manifest_sha256="1" * 64,
+        resources={"rootfs": "ubuntu-r1-rc7"},
+        version="0.8.0085",
+        version_code=22,
+    )
+    notes = release_notes(meta)
+    assert meta["signed"] is False and meta["signer_sha256"] is None
+    assert "UNSIGNED PRERELEASE" in notes
+    assert "NOT AN INSTALLABLE PRODUCTION RELEASE" in notes
+    assert "offline-signer: unsigned" in notes
+    assert "Install with `adb install`" not in notes

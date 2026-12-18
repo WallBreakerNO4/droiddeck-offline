@@ -21,7 +21,7 @@ from .catalog import parse_catalog, plan_watch, resolve_manual_pr, utc_day
 from .config import load_channels, load_pin
 from .errors import ConfigError, OfflineError, ReleaseError
 from .fetch import ResourceStore, fetch_resources
-from .models import BuildMetadata, Channel, ChannelConfig, ManualPr, Pin
+from .models import BuildMetadata, Catalog, Channel, ChannelConfig, ManualPr, Pin, ReleaseRef
 from .release import (
     ReleaseTarget,
     list_releases,
@@ -67,13 +67,9 @@ def _outside_repo(path: Path, root: Path, label: str) -> Path:
     return resolved
 
 
-def _configs(root: Path) -> tuple[Pin, dict[Channel, ChannelConfig], str]:
+def _configs(root: Path) -> tuple[Pin, dict[Channel, ChannelConfig]]:
     config = root / "config"
-    pin = load_pin(config / "pinned.json")
-    channels = load_channels(config / "channels.json")
-    raw = json.loads((config / "channels.json").read_text(encoding="utf-8"))
-    source_repo = str(raw.get("source_repo", ""))
-    return pin, channels, source_repo
+    return load_pin(config / "pinned.json"), load_channels(config / "channels.json")
 
 
 def _gh_api(token: str) -> Callable[[str], Any]:
@@ -123,7 +119,7 @@ def _fetch_text(url: str, dest: Path | None = None) -> str:
 
 def cmd_verify_config(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
+    pin, channels = _configs(root)
     from .source import patch_files
 
     patches = patch_files(root / "patches")
@@ -149,7 +145,7 @@ def cmd_verify_config(args: argparse.Namespace) -> int:
 
 def cmd_fetch(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, _, _ = _configs(root)
+    pin, _ = _configs(root)
     cache = _outside_repo(Path(args.cache_dir) if args.cache_dir else default_cache_dir(), root, "cache directory")
     store = ResourceStore(cache, repo_root=root)
     fetched = fetch_resources(pin, store, progress=lambda message: print(message, file=sys.stderr))
@@ -192,7 +188,7 @@ def _prepare_tree(
 
 def cmd_export(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, _, _ = _configs(root)
+    pin, _ = _configs(root)
     work = _outside_repo(Path(args.work_dir), root, "work directory")
     cache = _outside_repo(Path(args.cache_dir) if args.cache_dir else default_cache_dir(), root, "cache directory")
     source, applied = _prepare_tree(
@@ -249,7 +245,7 @@ def _build_metadata(
 
 def cmd_build(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
+    pin, channels = _configs(root)
     channel = Channel(args.channel)
     cfg = channels[channel]
     package = args.package or cfg.package
@@ -348,7 +344,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_stage(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
+    pin, channels = _configs(root)
     channel = Channel(args.channel)
     cfg = channels[channel]
     package = args.package or cfg.package
@@ -403,7 +399,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
+    pin, channels = _configs(root)
     channel = Channel(args.channel)
     package = args.package or channels[channel].package
     report = inspect_apk(
@@ -441,16 +437,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
-def _target(root: Path) -> ReleaseTarget:
-    _, _, source_repo = _configs(root)
-    if not source_repo:
-        source_repo = os.environ.get("GITHUB_REPOSITORY", "")
-    return target_from_env(os.environ, source_repo=source_repo)
+def _target() -> ReleaseTarget:
+    return target_from_env(os.environ)
 
 
 def cmd_sign(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
+    pin, channels = _configs(root)
     channel = Channel(args.channel)
     cfg = channels[channel]
     package = args.package or cfg.package
@@ -472,9 +465,6 @@ def cmd_sign(args: argparse.Namespace) -> int:
     )
     if before.signer_sha256:
         raise ReleaseError("input APK is already signed")
-    target = _target(root)
-    api = _gh_api(target.token)
-    verify_private_repo(target.repo, api=api)
     secrets = SigningSecrets.from_env(cfg.signing_secret_prefix)
     tools = find_build_tools(Path(args.build_tools) if args.build_tools else None)
     result = sign_apk(
@@ -519,16 +509,20 @@ def cmd_sign(args: argparse.Namespace) -> int:
 
 def cmd_publish(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
+    pin, channels = _configs(root)
     channel = Channel(args.channel)
     cfg = channels[channel]
     apk = Path(args.apk).expanduser().resolve()
     upstream_tag = args.upstream_tag or pin.upstream.tag
+    if args.allow_unsigned and args.signer_sha256:
+        raise ConfigError("--allow-unsigned and --signer-sha256 are mutually exclusive")
+    if not args.allow_unsigned and not args.signer_sha256:
+        raise ConfigError("signed publishing requires --signer-sha256; use --allow-unsigned for an unsigned prerelease")
     report = inspect_apk(
         apk,
         expected_package=cfg.package,
         expected_signer_sha256=args.signer_sha256,
-        require_signed=True,
+        require_signed=not args.allow_unsigned,
         pin=pin,
         channel=channel,
         expected_version=args.version,
@@ -538,11 +532,13 @@ def cmd_publish(args: argparse.Namespace) -> int:
         expected_upstream_tag=upstream_tag,
         expected_pr=args.pr or 0,
     )
-    target = _target(root)
+    target = _target()
     api = _gh_api(target.token)
     runner = _gh_run(target.token)
     verify_private_repo(target.repo, api=api)
-    signer = report.signer_sha256[0]
+    if args.allow_unsigned and report.signer_sha256:
+        raise ReleaseError("unsigned prerelease publishing requires an unsigned APK")
+    signer = report.signer_sha256[0] if report.signer_sha256 else None
     meta = make_release_metadata(
         channel=channel,
         package=cfg.package,
@@ -568,16 +564,20 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if out_dir.is_relative_to(root):
         raise ConfigError("publish output directory must be outside the source repository")
     meta_path, notes_path, sums_path = write_release_materials(out_dir, apk, meta)
+    title = args.title or f"DroidDeck Offline {channel.value} {report.version_name}"
+    if signer is None and "unsigned" not in title.lower():
+        title += " [unsigned prerelease]"
     publish_release(
         target,
         tag=args.tag,
-        title=args.title or f"DroidDeck Offline {channel.value} {report.version_name}",
+        title=title,
         notes_file=notes_path,
         files=[apk, meta_path, sums_path],
         channel=channel,
         api=api,
         runner=runner,
         signer_sha256=signer,
+        unsigned=signer is None,
     )
     deleted = prune_releases(target, channels, api=api, runner=runner)
     print(
@@ -586,6 +586,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 "release": f"https://github.com/{target.repo}/releases/tag/{args.tag}",
                 "tag": args.tag,
                 "apk_sha256": report.apk_sha256,
+                "signed": signer is not None,
                 "signer_sha256": signer,
                 "pruned": deleted,
             },
@@ -598,8 +599,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
 def cmd_prune(args: argparse.Namespace) -> int:
     root = project_root()
-    _, channels, _ = _configs(root)
-    target = _target(root)
+    _, channels = _configs(root)
+    target = _target()
     api = _gh_api(target.token)
     if args.dry_run:
         verify_private_repo(target.repo, api=api)
@@ -612,26 +613,38 @@ def cmd_prune(args: argparse.Namespace) -> int:
 
 def cmd_watch(args: argparse.Namespace) -> int:
     root = project_root()
-    pin, channels, _ = _configs(root)
-    local = bool(args.catalog_file and args.releases_file)
-    catalog_text = _fetch_text(args.catalog_file or pin.upstream.catalog_url)
-    catalog = parse_catalog(catalog_text)
+    pin, channels = _configs(root)
+    if args.stable and args.pr:
+        raise ConfigError("--stable and --pr are mutually exclusive")
+    if args.stable:
+        catalog = Catalog(
+            stable=ReleaseRef(
+                commit=pin.upstream.commit,
+                tag=pin.upstream.tag,
+                version=pin.upstream.version,
+                version_code=pin.upstream.version_code,
+                title=f"DroidDeck {pin.upstream.version}",
+            ),
+            preview=None,
+            generated_at=0,
+        )
+    else:
+        catalog = parse_catalog(_fetch_text(args.catalog_file or pin.upstream.catalog_url))
     manual: ManualPr | None = None
+    local = args.releases_file is not None
     if local:
         releases = json.loads(Path(args.releases_file).read_text(encoding="utf-8"))
         if not isinstance(releases, list):
             raise ConfigError("releases file must contain a JSON list")
         existing = watch_release_entries(releases)
     else:
-        target = _target(root)
+        target = _target()
         api = _gh_api(target.token)
         verify_private_repo(target.repo, api=api)
         releases = list_releases(target.repo, api=api)
         existing = watch_release_entries(releases)
         if args.pr:
-            source_token = os.environ.get("DROIDDECK_OFFLINE_SOURCE_TOKEN") or target.token
-            source_api = _gh_api(source_token)
-            pr_data = source_api(f"repos/Droid-Deck/DroidDeck/pulls/{args.pr}")
+            pr_data = api(f"repos/Droid-Deck/DroidDeck/pulls/{args.pr}")
             if not isinstance(pr_data, dict) or pr_data.get("state") != "open":
                 raise ConfigError(f"pull request #{args.pr} is not open")
             manual = resolve_manual_pr(args.pr, api=lambda path: pr_data)
@@ -761,7 +774,8 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--version")
     publish.add_argument("--version-code", type=int)
     publish.add_argument("--pr", type=int, default=0)
-    publish.add_argument("--signer-sha256", required=True)
+    publish.add_argument("--signer-sha256")
+    publish.add_argument("--allow-unsigned", action="store_true", help="publish a validated unsigned APK as a prerelease")
     publish.add_argument("--out-dir", required=True)
     publish.set_defaults(func=cmd_publish)
 
@@ -770,6 +784,7 @@ def build_parser() -> argparse.ArgumentParser:
     prune.set_defaults(func=cmd_prune)
 
     watch = sub.add_parser("watch")
+    watch.add_argument("--stable", action="store_true", help="plan only the stable build pinned in config/pinned.json")
     watch.add_argument("--pr", type=int, default=0)
     watch.add_argument("--now")
     watch.add_argument("--catalog-file")

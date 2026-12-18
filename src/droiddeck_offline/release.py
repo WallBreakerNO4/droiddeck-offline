@@ -1,4 +1,4 @@
-"""Private release repository safety, publishing, metadata and retention."""
+"""Current private repository release safety, publishing, metadata and retention."""
 
 from __future__ import annotations
 
@@ -27,38 +27,18 @@ _RUN = Callable[..., subprocess.CompletedProcess[str]]
 @dataclass(frozen=True)
 class ReleaseTarget:
     repo: str
-    source_repo: str
     token: str = field(repr=False)
 
-    @property
-    def confirmed(self) -> str:
-        return f"private:{self.repo}"
 
-
-def target_from_env(environ: dict[str, str] | os._Environ[str], *, source_repo: str) -> ReleaseTarget:
-    repo = environ.get("DROIDDECK_OFFLINE_RELEASE_REPO", "").strip()
-    confirm = environ.get("DROIDDECK_OFFLINE_RELEASE_CONFIRM", "").strip()
-    token = environ.get("DROIDDECK_OFFLINE_RELEASE_TOKEN", "").strip()
-    missing = [
-        name
-        for name, value in (
-            ("DROIDDECK_OFFLINE_RELEASE_REPO", repo),
-            ("DROIDDECK_OFFLINE_RELEASE_CONFIRM", confirm),
-            ("DROIDDECK_OFFLINE_RELEASE_TOKEN", token),
-        )
-        if not value
-    ]
+def target_from_env(environ: dict[str, str] | os._Environ[str]) -> ReleaseTarget:
+    repo = environ.get("GITHUB_REPOSITORY", "").strip()
+    token = (environ.get("GH_TOKEN") or environ.get("GITHUB_TOKEN") or "").strip()
+    missing = [name for name, value in (("GITHUB_REPOSITORY", repo), ("GH_TOKEN", token)) if not value]
     if missing:
-        raise ConfigError("missing private release configuration: " + ", ".join(missing))
+        raise ConfigError("missing current repository release configuration: " + ", ".join(missing))
     if not REPO_RE.fullmatch(repo):
-        raise ConfigError(f"invalid release repository name: {repo!r}")
-    if not REPO_RE.fullmatch(source_repo):
-        raise ConfigError(f"invalid source repository name: {source_repo!r}")
-    if repo.lower() == source_repo.lower():
-        raise ConfigError("release targets must be a separate repository from the source repository")
-    if confirm != f"private:{repo}":
-        raise ConfigError("DROIDDECK_OFFLINE_RELEASE_CONFIRM must be exactly 'private:<owner>/<repo>' for the target")
-    return ReleaseTarget(repo=repo, source_repo=source_repo, token=token)
+        raise ConfigError(f"invalid current repository name: {repo!r}")
+    return ReleaseTarget(repo=repo, token=token)
 
 
 def verify_private_repo(repo: str, *, api: _API) -> dict[str, Any]:
@@ -206,7 +186,7 @@ def _default_run(command: list[str], *, env: dict[str, str]) -> subprocess.Compl
 def _gh_env(token: str, base: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(base if base is not None else os.environ)
     env["GH_TOKEN"] = token
-    # Never let a source-repository token override the explicitly configured target token.
+    # Match gh's precedence and never let the lower-priority token override it.
     env.pop("GITHUB_TOKEN", None)
     return env
 
@@ -223,6 +203,7 @@ def publish_release(
     runner: _RUN = _default_run,
     base_env: dict[str, str] | None = None,
     signer_sha256: str | None = None,
+    unsigned: bool = False,
 ) -> None:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
         raise ReleaseError(f"invalid release tag: {tag!r}")
@@ -239,8 +220,10 @@ def publish_release(
         if signer_sha256 is not None:
             check_signer_isolation(channel, signer_sha256, existing)
         command = ["gh", "release", "create", tag, *[str(path) for path in files], "--repo", target.repo, "--title", title, "--notes-file", str(notes_file)]
-        if channel in (Channel.PREVIEW, Channel.TESTS):
+        if unsigned or channel in (Channel.PREVIEW, Channel.TESTS):
             command.append("--prerelease")
+        if unsigned:
+            command.append("--latest=false")
         result = runner(command, env=_gh_env(target.token, base_env))
     if result.returncode != 0:
         raise ReleaseError(f"gh release create failed: {(result.stderr or result.stdout).strip()[:500]}")
@@ -283,7 +266,7 @@ def make_release_metadata(
     upstream_version: str,
     apk_sha256: str,
     apk_size: int,
-    signer_sha256: str,
+    signer_sha256: str | None,
     manifest_sha256: str,
     resources: dict[str, str],
     pr: int = 0,
@@ -303,6 +286,7 @@ def make_release_metadata(
         "pr": pr,
         "apk_sha256": apk_sha256,
         "apk_size": apk_size,
+        "signed": signer_sha256 is not None,
         "signer_sha256": signer_sha256,
         "offline_manifest_sha256": manifest_sha256,
         "resources": dict(sorted(resources.items())),
@@ -310,8 +294,9 @@ def make_release_metadata(
 
 
 def release_notes(meta: dict[str, Any]) -> str:
+    unsigned = not meta.get("signed", bool(meta.get("signer_sha256")))
     lines = [
-        f"DroidDeck Offline {meta['channel']} build",
+        f"DroidDeck Offline {meta['channel']} build" + (" — UNSIGNED PRERELEASE" if unsigned else ""),
         "",
         f"- Tag: `{meta['tag']}`",
         f"- Package: `{meta['package']}`",
@@ -325,10 +310,21 @@ def release_notes(meta: dict[str, Any]) -> str:
         f"- APK size: {meta['apk_size']} bytes",
         "- Bundled resources: " + ", ".join(f"{key} `{value}`" for key, value in meta["resources"].items()),
         "",
-        f"offline-signer: {meta['signer_sha256']}",
+        f"offline-signer: {meta['signer_sha256'] or 'unsigned'}",
         "",
-        "Install with `adb install` after allowing installs from unknown sources. The APK is built for offline first-run provisioning of the Linux runtime, DroidDeck-Proton and the ARM64 Steam client. It contains no Steam account data and no desktop/KDE package.",
     ]
+    if unsigned:
+        lines.append(
+            "**UNSIGNED APK — NOT AN INSTALLABLE PRODUCTION RELEASE.** The APK passed offline content, "
+            "resource integrity and metadata validation, but it has no verified Android signature. "
+            "Sign it with a trusted key and verify the signed APK with `ddoffline sign` before installation."
+        )
+    else:
+        lines.append(
+            "Install with `adb install` after allowing installs from unknown sources. The APK is built for "
+            "offline first-run provisioning of the Linux runtime, DroidDeck-Proton and the ARM64 Steam client. "
+            "It contains no Steam account data and no desktop/KDE package."
+        )
     return "\n".join(lines) + "\n"
 
 
