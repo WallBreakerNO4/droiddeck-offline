@@ -10,12 +10,12 @@ def _text(name: str) -> str:
     return (WORKFLOWS / name).read_text(encoding="utf-8")
 
 
-def test_schedule_follows_stable_and_preview_while_manual_dispatch_requires_explicit_publish() -> None:
+def test_schedule_publishes_automatically_and_manual_dispatch_defaults_to_publish() -> None:
     workflow = _text("offline-release.yml")
     assert 'cron: "0 */6 * * *"' in workflow
     assert "workflow_dispatch:" in workflow
     assert re.search(
-        r"mode:\n\s+description:.*\n\s+type: choice\n\s+options:\n\s+- verify-only\n\s+- publish\n\s+default: verify-only",
+        r"mode:\n\s+description:.*\n\s+type: choice\n\s+options:\n\s+- verify-only\n\s+- publish\n\s+default: publish",
         workflow,
     )
     assert re.search(r"stable:\n\s+description:.*\n\s+type: boolean\n\s+default: true", workflow)
@@ -23,30 +23,20 @@ def test_schedule_follows_stable_and_preview_while_manual_dispatch_requires_expl
     assert "args+=(--stable)" in workflow
     assert "--pr" in workflow
     watch = workflow.split("\n  watch:\n", 1)[1].split("\n  publish:\n", 1)[0]
-    assert "EVENT_NAME: ${{ github.event_name }}" in watch
-    assert 'if [ "${EVENT_NAME:-}" = "schedule" ]; then' in watch
-    assert "args+=(--verified-file config/verification-state.json)" in watch
-    assert 'elif [ "${MODE_INPUT:-verify-only}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then' in watch
+    assert "args+=(--verified-file" not in watch
+    assert "verification-state" not in workflow
+    assert 'if [ "${MODE_INPUT:-publish}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then' in watch
     assert "args+=(--releases-file" in watch
     report = workflow.split("- name: Report verify-only result", 1)[1]
-    assert "if: github.event_name == 'schedule' || github.event.inputs.mode != 'publish'" in report.split("run:", 1)[0]
+    assert "if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'verify-only'" in report.split("run:", 1)[0]
     assert "verify-only: skipped publishing" in report.split("- name: Publish to the current repository", 1)[0]
     publish = workflow.split("- name: Publish to the current repository", 1)[1]
     header = publish.split("run:", 1)[0]
-    assert "if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'publish'" in header
-    record = workflow.split("- name: Record scheduled verification success", 1)[1]
-    record_header = record.split("run:", 1)[0]
-    assert "if: github.event_name == 'schedule'" in record_header
-    assert "GH_TOKEN: ${{ github.token }}" in record_header
-    record_body = record.split("- name: Remove plaintext build outputs from the runner", 1)[0]
-    assert "record-verified" in record_body and "--file config/verification-state.json" in record_body
-    assert "commit -m" in record_body and "push origin" in record_body
-    assert "gh auth git-credential" in record_body
-    assert (
-        workflow.index("- name: Report verify-only result")
-        < workflow.index("- name: Publish to the current repository")
-        < workflow.index("- name: Record scheduled verification success")
-    )
+    assert "if: github.event_name == 'schedule' || github.event.inputs.mode != 'verify-only'" in header
+    assert "record-verified" not in workflow
+    assert "push origin" not in workflow
+    assert "gh auth git-credential" not in workflow
+    assert workflow.index("- name: Report verify-only result") < workflow.index("- name: Publish to the current repository")
 
 
 def test_workflows_avoid_artifact_caches_and_untrusted_pr_target() -> None:

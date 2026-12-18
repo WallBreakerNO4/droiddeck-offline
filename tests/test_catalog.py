@@ -5,12 +5,9 @@ import pytest
 
 from droiddeck_offline.catalog import (
     parse_catalog,
-    parse_verification_state,
     plan_watch,
-    record_verification_success,
     resolve_manual_pr,
     utc_day,
-    verification_release_entries,
 )
 from droiddeck_offline.config import ConfigError, load_channels, load_pin
 from droiddeck_offline.models import Channel, ManualPr, ReleaseRef
@@ -246,93 +243,34 @@ def test_manual_pr_with_empty_history_only_plans_the_requested_test_build() -> N
     assert action.version_code == (catalog.main_version_code or (catalog.preview.version_code if catalog.preview else catalog.stable.version_code))
 
 
-def test_verification_state_records_successes_and_deduplicates_scheduled_runs(tmp_path: Path) -> None:
+def test_watch_plans_verified_but_unpublished_versions_for_publish() -> None:
     pin = load_pin(ROOT / "config" / "pinned.json")
     channels = load_channels(ROOT / "config" / "channels.json")
     catalog = parse_catalog(json.dumps(CATALOG))
-    state = tmp_path / "verification-state.json"
-    stable_commit = "2934f5b96a007afd4184a5e9f746e4599c1a9ca9"
-    preview_commit = "cdf8a69ba8a23a2a8ca9627c0bf403f7c12c9648"
-    assert record_verification_success(
-        state,
-        channel=Channel.STABLE,
-        tag="offline-stable-0.8.0085-2934f5b96a00",
-        commit=stable_commit,
-        verified_at="2026-12-17T12:00:00Z",
-    ) is True
-    assert record_verification_success(
-        state,
-        channel=Channel.PREVIEW,
-        tag="offline-preview-20261217-cdf8a69ba8a2",
-        commit=preview_commit,
-        verified_at="2026-12-17T12:00:00Z",
-    ) is True
-    assert record_verification_success(
-        state,
-        channel=Channel.PREVIEW,
-        tag="offline-preview-20261217-cdf8a69ba8a2",
-        commit=preview_commit,
-        verified_at="2026-12-17T12:00:00Z",
-    ) is False
-    records = parse_verification_state(state.read_text(encoding="utf-8"))
-    assert set(records) == {Channel.STABLE, Channel.PREVIEW}
-    entries = verification_release_entries(records)
-    now = utc_day("2026-12-17T12:00:00Z")
-    assert plan_watch(catalog=catalog, pin=pin, channels=channels, existing=entries, now=now, pr=None) == []
-    # The same preview commit stays verified on later days; a new preview commit is
-    # still limited to one scheduled preview build per UTC day.
-    assert plan_watch(
-        catalog=catalog, pin=pin, channels=channels, existing=entries,
-        now=utc_day("2026-12-18T00:00:01Z"), pr=None,
-    ) == []
-    moved = json.loads(json.dumps(CATALOG))
-    moved["preview"]["commit"] = "e" * 40
-    moved["preview"]["tag"] = "main-eeeeeee"
-    moved_catalog = parse_catalog(json.dumps(moved))
-    assert plan_watch(
-        catalog=moved_catalog, pin=pin, channels=channels, existing=entries,
-        now=utc_day("2026-12-17T18:00:00Z"), pr=None,
-    ) == []
-    next_day = plan_watch(
-        catalog=moved_catalog, pin=pin, channels=channels, existing=entries,
-        now=utc_day("2026-12-18T00:00:01Z"), pr=None,
+    preview_only = [
+        {"tag": "offline-preview-20261216-cdf8a69ba8a2", "createdAt": "2026-12-16T10:00:00Z",
+         "commit": "cdf8a69ba8a23a2a8ca9627c0bf403f7c12c9648"},
+    ]
+    plan = plan_watch(
+        catalog=catalog,
+        pin=pin,
+        channels=channels,
+        existing=preview_only,
+        now=utc_day("2026-12-17T12:00:00Z"),
+        pr=None,
     )
-    assert [action.channel for action in next_day] == [Channel.PREVIEW]
-    assert next_day[0].commit == "e" * 40
-    assert record_verification_success(
-        state,
-        channel=Channel.PREVIEW,
-        tag="offline-preview-20261218-eeeeeeeeeeee",
-        commit="e" * 40,
-        verified_at="2026-12-18T00:00:01Z",
-    ) is True
-    updated = parse_verification_state(state.read_text(encoding="utf-8"))
-    assert updated[Channel.PREVIEW].commit == "e" * 40
-    assert updated[Channel.STABLE].commit == stable_commit
-
-
-def test_verification_state_rejects_invalid_or_mismatched_entries(tmp_path: Path) -> None:
-    state = tmp_path / "verification-state.json"
-    with pytest.raises(ConfigError):
-        parse_verification_state('{"schema": 2, "channels": {}}')
-    with pytest.raises(ConfigError):
-        parse_verification_state('{"schema": 1, "channels": {"unknown": {}}}')
-    with pytest.raises(ConfigError):
-        record_verification_success(
-            state,
-            channel=Channel.PREVIEW,
-            tag="offline-stable-0.8.0085-2934f5b96a00",
-            commit="2934f5b96a007afd4184a5e9f746e4599c1a9ca9",
-            verified_at="2026-12-17T12:00:00Z",
-        )
-    with pytest.raises(ConfigError):
-        record_verification_success(
-            state,
-            channel=Channel.STABLE,
-            tag="offline-stable-0.8.0085-2934f5b96a00",
-            commit="a" * 40,
-            verified_at="2026-12-17T12:00:00Z",
-        )
+    assert [action.channel for action in plan] == [Channel.STABLE]
+    assert plan[0].tag == "offline-stable-0.8.0085-2934f5b96a00"
+    # A verified-but-unpublished preview is also planned again on the next allowed UTC day.
+    other_day = plan_watch(
+        catalog=catalog,
+        pin=pin,
+        channels=channels,
+        existing=[],
+        now=utc_day("2026-12-17T12:00:00Z"),
+        pr=None,
+    )
+    assert [action.channel for action in other_day] == [Channel.PREVIEW, Channel.STABLE]
 
 
 def test_manual_pr_deduplicates_against_older_test_tags_without_commit_field() -> None:

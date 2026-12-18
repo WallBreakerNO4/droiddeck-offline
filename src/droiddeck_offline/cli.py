@@ -19,12 +19,9 @@ from .assets import stage_offline_bundle
 from .builder import BuildRequest, build_apk, build_env
 from .catalog import (
     parse_catalog,
-    parse_verification_state,
     plan_watch,
-    record_verification_success,
     resolve_manual_pr,
     utc_day,
-    verification_release_entries,
 )
 from .config import load_channels, load_pin
 from .errors import ConfigError, OfflineError, ReleaseError
@@ -636,24 +633,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
     else:
         catalog = parse_catalog(_fetch_text(args.catalog_file or pin.upstream.catalog_url))
     manual: ManualPr | None = None
-    verified: list[dict[str, str]] = []
-    if args.verified_file:
-        try:
-            text = Path(args.verified_file).read_text(encoding="utf-8")
-        except OSError as exc:
-            raise ConfigError(f"cannot read verification state file {args.verified_file}: {exc}") from exc
-        verified = verification_release_entries(parse_verification_state(text))
     local = args.releases_file is not None
     if local:
         releases = json.loads(Path(args.releases_file).read_text(encoding="utf-8"))
         if not isinstance(releases, list):
             raise ConfigError("releases file must contain a JSON list")
-        existing = watch_release_entries(releases) + verified
+        existing = watch_release_entries(releases)
     else:
         target = _target()
         api = _gh_api(target.token)
         releases = list_releases(target.repo, api=api)
-        existing = watch_release_entries(releases) + verified
+        existing = watch_release_entries(releases)
         if args.pr:
             pr_data = api(f"repos/Droid-Deck/DroidDeck/pulls/{args.pr}")
             if not isinstance(pr_data, dict) or pr_data.get("state") != "open":
@@ -685,32 +675,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 }
                 for action in actions
             ],
-            indent=2,
-            sort_keys=True,
-        )
-    )
-    return 0
-
-
-def cmd_record_verified(args: argparse.Namespace) -> int:
-    path = Path(args.file).expanduser()
-    verified_at = args.verified_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    changed = record_verification_success(
-        path,
-        channel=Channel(args.channel),
-        tag=args.tag,
-        commit=args.commit,
-        verified_at=verified_at,
-    )
-    print(
-        json.dumps(
-            {
-                "file": str(path),
-                "channel": args.channel,
-                "tag": args.tag,
-                "commit": args.commit,
-                "changed": changed,
-            },
             indent=2,
             sort_keys=True,
         )
@@ -826,17 +790,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--now")
     watch.add_argument("--catalog-file")
     watch.add_argument("--releases-file")
-    watch.add_argument("--verified-file", help="JSON record of versions already verified by scheduled runs")
     watch.add_argument("--pr-commit")
     watch.set_defaults(func=cmd_watch)
-
-    record = sub.add_parser("record-verified")
-    record.add_argument("--file", required=True)
-    record.add_argument("--channel", choices=[c.value for c in Channel], required=True)
-    record.add_argument("--tag", required=True)
-    record.add_argument("--commit", required=True)
-    record.add_argument("--verified-at")
-    record.set_defaults(func=cmd_record_verified)
     return parser
 
 
