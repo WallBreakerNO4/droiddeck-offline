@@ -1,6 +1,9 @@
 name: Offline release watch
 
 on:
+  schedule:
+    # Check the official stable and preview releases every 6 hours; scheduled runs are verify-only.
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -50,6 +53,7 @@ jobs:
       - name: Plan build matrix
         id: plan
         env:
+          EVENT_NAME: ${{ github.event_name }}
           MODE_INPUT: ${{ github.event.inputs.mode }}
           PR_INPUT: ${{ github.event.inputs.pr }}
           STABLE_INPUT: ${{ github.event.inputs.stable }}
@@ -64,7 +68,9 @@ jobs:
           elif [ "${STABLE_INPUT:-false}" = "true" ]; then
             args+=(--stable)
           fi
-          if [ "${MODE_INPUT:-verify-only}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then
+          if [ "${EVENT_NAME:-}" = "schedule" ]; then
+            args+=(--verified-file config/verification-state.json)
+          elif [ "${MODE_INPUT:-verify-only}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then
             printf '[]\n' > "$RUNNER_TEMP/releases.json"
             args+=(--releases-file "$RUNNER_TEMP/releases.json")
           fi
@@ -217,7 +223,7 @@ jobs:
           uv run --locked ddoffline "${args[@]}" > "$RUNNER_TEMP/signed/sign.json"
           cat "$RUNNER_TEMP/signed/sign.json"
       - name: Report verify-only result
-        if: github.event.inputs.mode != 'publish'
+        if: github.event_name == 'schedule' || github.event.inputs.mode != 'publish'
         run: |
           set -euo pipefail
           if [ -f "$RUNNER_TEMP/signed/sign.json" ]; then
@@ -227,7 +233,7 @@ jobs:
           fi
           echo "verify-only: skipped publishing"
       - name: Publish to the current repository
-        if: github.event.inputs.mode == 'publish'
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'publish'
         env:
           CHANNEL: ${{ matrix.channel }}
           TAG: ${{ matrix.tag }}
@@ -260,6 +266,29 @@ jobs:
           if [ -n "${VERSION:-}" ]; then args+=(--version "$VERSION"); fi
           if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
           uv run --locked ddoffline "${args[@]}"
+      - name: Record scheduled verification success
+        if: github.event_name == 'schedule'
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          TAG: ${{ matrix.tag }}
+          COMMIT: ${{ matrix.commit }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          uv run --locked ddoffline record-verified \
+            --file config/verification-state.json \
+            --channel "$CHANNEL" --tag "$TAG" --commit "$COMMIT"
+          if git diff --quiet -- config/verification-state.json; then
+            echo "verification state already records $CHANNEL $TAG"
+            exit 0
+          fi
+          git add config/verification-state.json
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "记录 $CHANNEL 定时验证成功 [skip ci]"
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+              push origin "HEAD:$DEFAULT_BRANCH"
       - name: Remove plaintext build outputs from the runner
         if: always()
         run: rm -rf "$RUNNER_TEMP/work" "$RUNNER_TEMP/cache" "$RUNNER_TEMP/out" "$RUNNER_TEMP/signed" "$RUNNER_TEMP/publish"

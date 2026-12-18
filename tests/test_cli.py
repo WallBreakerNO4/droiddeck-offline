@@ -83,6 +83,53 @@ def test_watch_stable_uses_pin_without_catalog_and_deduplicates_current_release(
     assert json.loads(capsys.readouterr().out) == []
 
 
+def test_record_verified_and_scheduled_watch_deduplicates_against_state(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    state_path = tmp_path / "verification-state.json"
+    stable_commit = "2934f5b96a007afd4184a5e9f746e4599c1a9ca9"
+    preview_commit = "c" * 40
+    for channel, tag, commit in (
+        ("stable", "offline-stable-0.8.0085-2934f5b96a00", stable_commit),
+        ("preview", "offline-preview-20261217-cccccccccccc", preview_commit),
+    ):
+        assert cli.main([
+            "record-verified", "--file", str(state_path), "--channel", channel,
+            "--tag", tag, "--commit", commit, "--verified-at", "2026-12-17T12:00:00Z",
+        ]) == 0
+        assert json.loads(capsys.readouterr().out)["changed"] is True
+    assert cli.main([
+        "record-verified", "--file", str(state_path), "--channel", "stable",
+        "--tag", "offline-stable-0.8.0085-2934f5b96a00", "--commit", stable_commit,
+        "--verified-at", "2026-12-17T12:00:00Z",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["changed"] is False
+    catalog = {
+        "schema": 1,
+        "sourceRepo": "Droid-Deck/DroidDeck",
+        "ciRepo": "Droid-Deck/DroidDeck-CI",
+        "generatedAt": 1,
+        "stable": {
+            "tag": "0.8.0085", "version": "0.8.0085", "versionCode": 22,
+            "commit": stable_commit, "pr": 0, "title": "DroidDeck 0.8.0085",
+        },
+        "preview": {
+            "tag": "main-ccccccc", "version": None, "versionCode": 22,
+            "commit": preview_commit, "pr": 0, "title": "preview",
+        },
+        "previews": [], "recentPreviews": [], "tests": [],
+    }
+    catalog_path = tmp_path / "catalog.json"
+    releases_path = tmp_path / "releases.json"
+    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+    releases_path.write_text("[]", encoding="utf-8")
+    assert cli.main([
+        "watch", "--catalog-file", str(catalog_path), "--releases-file", str(releases_path),
+        "--verified-file", str(state_path), "--now", "2026-12-17T18:00:00Z",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
 def test_watch_local_manual_pr_plans_only_tests_with_planned_metadata(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
