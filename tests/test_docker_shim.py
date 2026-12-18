@@ -51,6 +51,8 @@ def test_builder_image_provides_a_shared_non_root_toolchain() -> None:
     assert "/root/.cargo" not in dockerfile
     assert "RUSTUP_HOME=/opt/rust/rustup" in dockerfile
     assert "CARGO_HOME=/opt/rust/cargo" in dockerfile
+    assert "ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org" in dockerfile
+    assert "ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup" in dockerfile
     assert "PATH=/opt/rust/cargo/bin" in dockerfile or "/opt/rust/cargo/bin" in dockerfile
     assert "chmod -R a+rX /opt/rust" in dockerfile or "chmod -R a+rwX /opt/rust" in dockerfile
     for package in ("gawk", "patch", "multilib", "openssl"):
