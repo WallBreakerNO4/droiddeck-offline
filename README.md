@@ -170,7 +170,7 @@ uv run --locked ddoffline inspect \
 
 限制/缺口（按实际配置补齐）：
 
-- 完整 APK 构建继承上游重工具链（Docker、NDK、Rust/Go、MinGW 等）；Actions 每次从 `docker/Dockerfile.build` 构建本地镜像，因此首次运行需要较长构建时间和足够磁盘，但不创建或推送远端镜像。本地完整构建已验证 stable 基准的 unsigned APK；preview/tests 变体的完整打包逻辑由单元与工作流测试覆盖，尚未逐通道实际打包，也未进行真机安装验收。
+- 完整 APK 构建继承上游重工具链（Docker、NDK、Rust/Go、MinGW 等）；Actions 每次从 `docker/Dockerfile.build` 构建本地镜像，因此首次运行需要较长构建时间和足够磁盘，但不创建或推送远端镜像。工作流会清理无关宿主工具与 Docker 构建缓存，并在 APK 校验后删除构建镜像；最终签名/检查所需的 Android build-tools 和 Java 会保留。本地完整构建已验证 stable 基准的 unsigned APK；preview/tests 变体的完整打包逻辑由单元与工作流测试覆盖，尚未逐通道实际打包，也未进行真机安装验收。
 - 离线 Steam 包固定为 `steamdeck_publicbeta` build `1793740892`，暂时不随线上频道自动更新；更新需刷新 `config/pinned.json` 并重新验证。Steam 正常联网登录本身需要设备联网。
 - 不包含 Steam 账号、`userdata`、KDE/桌面或可选商店包；Steam 首次运行后仍会按既有机制联网更新客户端/游戏。
 - 首次运行需要约 6–8 GB 可用空间（APK 本地约 1.2 GB + 临时校验复制 + 解压后的 rootfs/Proton/Steam）。失败时保留上游的 `.new/.old` 恢复与标记语义。

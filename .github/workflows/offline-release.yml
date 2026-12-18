@@ -120,10 +120,28 @@ jobs:
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "APK distribution mode: $mode"
+      - name: Free runner disk space while retaining APK inspection tools
+        run: |
+          set -euo pipefail
+          if [ -d /usr/local/lib/android/sdk/build-tools ]; then
+            cp -a /usr/local/lib/android/sdk/build-tools "$RUNNER_TEMP/android-build-tools"
+            sudo rm -rf /usr/local/lib/android
+            sudo mkdir -p /usr/local/lib/android/sdk
+            sudo mv "$RUNNER_TEMP/android-build-tools" /usr/local/lib/android/sdk/build-tools
+          fi
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo rm -rf /usr/local/share/chromium /usr/local/share/chrome-driver
+          sudo rm -rf /usr/local/share/gecko_driver /usr/local/share/firefox
+          df -h /
       - name: Build the disposable builder image
         run: >-
           docker build --file docker/Dockerfile.build
           --tag ddoffline-builder:${{ github.run_id }}-${{ github.run_attempt }} .
+      - name: Remove Docker build cache before fetching build inputs
+        run: |
+          docker builder prune -af
+          docker image prune -f
+          df -h /
       - name: Build inside disposable container without secrets
         env:
           DDOFFLINE_BUILDER_IMAGE: ddoffline-builder:${{ github.run_id }}-${{ github.run_attempt }}
@@ -146,6 +164,11 @@ jobs:
           if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
           if [ "${PR:-0}" != "0" ]; then args+=(--ref "refs/pull/$PR/head"); fi
           bash scripts/run_isolated_build.sh "${args[@]}"
+      - name: Remove the builder image after APK validation
+        run: |
+          docker image rm ddoffline-builder:${{ github.run_id }}-${{ github.run_attempt }}
+          docker image prune -f
+          df -h /
       - name: Sign APK with the channel's isolated key
         if: steps.signing.outputs.mode == 'signed'
         env:

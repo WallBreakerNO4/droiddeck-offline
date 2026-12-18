@@ -73,6 +73,22 @@ def test_release_build_is_secretless_and_builds_local_builder_image() -> None:
     assert "vars.DDOFFLINE_BUILD_COMMAND" not in text
 
 
+def test_release_reclaims_disk_without_removing_apk_inspection_tools() -> None:
+    text = _text("offline-release.yml")
+    cleanup = text.split("- name: Free runner disk space while retaining APK inspection tools", 1)[1]
+    cleanup = cleanup.split("- name: Build the disposable builder image", 1)[0]
+    assert "cp -a /usr/local/lib/android/sdk/build-tools" in cleanup
+    assert "sudo mv \"$RUNNER_TEMP/android-build-tools\" /usr/local/lib/android/sdk/build-tools" in cleanup
+    assert "/usr/share/dotnet" in cleanup
+    assert "/usr/lib/jvm" not in cleanup
+    cache = text.split("- name: Remove Docker build cache before fetching build inputs", 1)[1]
+    cache = cache.split("- name: Build inside disposable container without secrets", 1)[0]
+    assert "docker builder prune -af" in cache
+    remove = text.split("- name: Remove the builder image after APK validation", 1)[1]
+    remove = remove.split("- name: Sign APK with the channel's isolated key", 1)[0]
+    assert "docker image rm ddoffline-builder:" in remove
+
+
 def test_signing_is_optional_only_when_all_keys_are_absent() -> None:
     text = _text("offline-release.yml")
     select = text.split("- name: Select signed or unsigned prerelease mode", 1)[1]
