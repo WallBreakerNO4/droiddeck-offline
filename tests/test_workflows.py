@@ -10,14 +10,24 @@ def _text(name: str) -> str:
     return (WORKFLOWS / name).read_text(encoding="utf-8")
 
 
-def test_watch_runs_every_six_hours_and_manual_defaults_to_pinned_stable() -> None:
+def test_manual_dispatch_defaults_to_verify_only_and_requires_explicit_publish() -> None:
     workflow = _text("offline-release.yml")
-    assert 'cron: "0 */6 * * *"' in workflow
+    assert "schedule:" not in workflow and "cron:" not in workflow
     assert "workflow_dispatch:" in workflow
+    assert re.search(
+        r"mode:\n\s+description:.*\n\s+type: choice\n\s+options:\n\s+- verify-only\n\s+- publish\n\s+default: verify-only",
+        workflow,
+    )
     assert re.search(r"stable:\n\s+description:.*\n\s+type: boolean\n\s+default: true", workflow)
     assert re.search(r"pr:\n\s+description:.*\n\s+required: false", workflow)
     assert "args+=(--stable)" in workflow
     assert "--pr" in workflow
+    assert "args+=(--releases-file" in workflow
+    publish = workflow.split("- name: Publish to the current repository", 1)[1]
+    header = publish.split("run:", 1)[0]
+    assert "if: github.event.inputs.mode == 'publish'" in header
+    report = workflow.split("- name: Report verify-only result", 1)[1]
+    assert "verify-only: skipped publishing" in report.split("- name: Publish to the current repository", 1)[0]
 
 
 def test_workflows_avoid_artifact_caches_and_untrusted_pr_target() -> None:
@@ -97,13 +107,13 @@ def test_signing_is_optional_only_when_all_keys_are_absent() -> None:
     assert "refusing to fall back to unsigned" in select
     assert "GH_TOKEN" not in select and "GITHUB_TOKEN" not in select
     sign = text.split("- name: Sign APK with the channel's isolated key", 1)[1]
-    sign = sign.split("- name: Publish to the current private repository", 1)[0]
-    assert "if: steps.signing.outputs.mode == 'signed'" in sign
+    sign = sign.split("- name: Publish to the current repository", 1)[0]
+    assert "if: github.ref_name == github.event.repository.default_branch && steps.signing.outputs.mode == 'signed'" in sign
     assert "secrets.DDOFFLINE_SIGNING_KEYSTORE_B64" in sign
     for prefix in ("DDOFFLINE_STABLE", "DDOFFLINE_PREVIEW", "DDOFFLINE_TESTS"):
         assert prefix in sign
     assert "GH_TOKEN" not in sign and "GITHUB_TOKEN" not in sign
-    publish = text.split("- name: Publish to the current private repository", 1)[1]
+    publish = text.split("- name: Publish to the current repository", 1)[1]
     assert '--apk "$apk" --allow-unsigned' in publish
     assert '--apk "$apk" --signer-sha256 "$signer"' in publish
     assert "rm -rf \"$RUNNER_TEMP/work\"" in text
@@ -125,7 +135,7 @@ def test_release_workflow_passes_planned_metadata_to_build_sign_and_publish() ->
     assert "UPSTREAM_TAG: ${{ matrix.upstream_tag }}" in build
     assert "--upstream-tag" in build
     sign = text.split("- name: Sign APK with the channel's isolated key", 1)[1]
-    sign = sign.split("- name: Publish to the current private repository", 1)[0]
+    sign = sign.split("- name: Publish to the current repository", 1)[0]
     for env in (
         "COMMIT: ${{ matrix.commit }}",
         "VERSION: ${{ matrix.version }}",
@@ -135,7 +145,7 @@ def test_release_workflow_passes_planned_metadata_to_build_sign_and_publish() ->
         assert env in sign
     for arg in ("--commit", "--tag", "--version", "--version-code", "--upstream-tag"):
         assert arg in sign
-    publish = text.split("- name: Publish to the current private repository", 1)[1]
+    publish = text.split("- name: Publish to the current repository", 1)[1]
     assert "UPSTREAM_TAG: ${{ matrix.upstream_tag }}" in publish
     assert "--upstream-tag" in publish and "--version-code" in publish
     script = (ROOT / "scripts" / "run_isolated_build.sh").read_text(encoding="utf-8")
@@ -144,7 +154,10 @@ def test_release_workflow_passes_planned_metadata_to_build_sign_and_publish() ->
 
 def test_release_workflow_pins_trusted_default_branch_and_does_not_run_upstream_in_sign_steps() -> None:
     text = _text("offline-release.yml")
-    assert "if: github.ref_name == github.event.repository.default_branch" in text
+    watch = text.split("\n  watch:\n", 1)[1].split("\n  publish:\n", 1)[0]
+    publish = text.split("\n  publish:\n", 1)[1]
+    assert "if: github.ref_name == github.event.repository.default_branch" in watch
+    assert "if: github.ref_name == github.event.repository.default_branch && needs.watch.outputs.count != '0'" in publish
     sign = text.split("- name: Sign APK with the channel's isolated key", 1)[1]
     sign = sign.split("- name: Remove plaintext build outputs", 1)[0]
     assert "git fetch" not in sign and "gh release" not in sign

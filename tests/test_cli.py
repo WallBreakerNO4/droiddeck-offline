@@ -131,8 +131,7 @@ def test_sign_and_publish_inspect_before_loading_secrets_or_publishing(
                  "DDOFFLINE_PREVIEW_KEY_PASSWORD"):
         monkeypatch.delenv(name, raising=False)
     calls: list[object] = []
-    monkeypatch.setattr(cli, "verify_private_repo", lambda repo, api: {"private": True})
-    monkeypatch.setattr(cli, "_gh_api", lambda token: (lambda path: {"private": True, "visibility": "private"}))
+    monkeypatch.setattr(cli, "_gh_api", lambda token: (lambda path: {}))
     monkeypatch.setattr(cli, "_gh_run", lambda token: (lambda command, env: calls.append(command)))
     rc = cli.main([
         "sign", "--channel", "preview", "--apk-in", str(bad), "--apk-out", str(tmp_path / "out.apk"),
@@ -193,8 +192,7 @@ def test_publish_unsigned_validates_contents_and_marks_prerelease_metadata(
     published: dict[str, Any] = {}
     monkeypatch.setattr(cli, "inspect_apk", fake_inspect)
     monkeypatch.setattr(cli, "_target", lambda: ReleaseTarget(repo="WallBreakerNO4/droiddeck-offline", token="token"))
-    monkeypatch.setattr(cli, "_gh_api", lambda token: (lambda path: {"private": True, "visibility": "private"}))
-    monkeypatch.setattr(cli, "verify_private_repo", lambda repo, api: {"private": True})
+    monkeypatch.setattr(cli, "_gh_api", lambda token: (lambda path: {}))
     monkeypatch.setattr(cli, "publish_release", lambda target, **kwargs: published.update(kwargs))
     monkeypatch.setattr(cli, "prune_releases", lambda *args, **kwargs: [])
     out_dir = tmp_path / "publish"

@@ -1,11 +1,15 @@
 name: Offline release watch
 
 on:
-  schedule:
-    # Check the official stable and preview releases every 6 hours.
-    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "verify-only builds, signs and verifies without publishing"
+        type: choice
+        options:
+          - verify-only
+          - publish
+        default: verify-only
       stable:
         description: "Build only the stable version pinned in config/pinned.json"
         type: boolean
@@ -46,6 +50,7 @@ jobs:
       - name: Plan build matrix
         id: plan
         env:
+          MODE_INPUT: ${{ github.event.inputs.mode }}
           PR_INPUT: ${{ github.event.inputs.pr }}
           STABLE_INPUT: ${{ github.event.inputs.stable }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -59,6 +64,10 @@ jobs:
           elif [ "${STABLE_INPUT:-false}" = "true" ]; then
             args+=(--stable)
           fi
+          if [ "${MODE_INPUT:-verify-only}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then
+            printf '[]\n' > "$RUNNER_TEMP/releases.json"
+            args+=(--releases-file "$RUNNER_TEMP/releases.json")
+          fi
           uv run --locked ddoffline "${args[@]}" > "$RUNNER_TEMP/plan.json"
           count=$(jq 'length' "$RUNNER_TEMP/plan.json")
           echo "count=$count" >> "$GITHUB_OUTPUT"
@@ -70,15 +79,15 @@ jobs:
           cat "$RUNNER_TEMP/plan.json"
 
   publish:
-    name: Build, validate and publish ${{ matrix.channel }}
+    name: Build, validate and sign ${{ matrix.channel }}
     needs: watch
-    if: needs.watch.outputs.count != '0'
+    if: github.ref_name == github.event.repository.default_branch && needs.watch.outputs.count != '0'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     permissions:
       contents: write
-    # Channel environments contain only optional isolated signing keys. tests can
-    # additionally require reviewers without affecting build or release credentials.
+    # Channel environments hold optional isolated signing keys; tests can
+    # additionally require reviewers without affecting build steps.
     environment: ${{ matrix.environment }}
     concurrency:
       group: offline-publish
@@ -170,7 +179,7 @@ jobs:
           docker image prune -f
           df -h /
       - name: Sign APK with the channel's isolated key
-        if: steps.signing.outputs.mode == 'signed'
+        if: github.ref_name == github.event.repository.default_branch && steps.signing.outputs.mode == 'signed'
         env:
           CHANNEL: ${{ matrix.channel }}
           TAG: ${{ matrix.tag }}
@@ -207,7 +216,18 @@ jobs:
           if [ -n "${EXPECTED_SIGNER:-}" ]; then args+=(--expected-signer-sha256 "$EXPECTED_SIGNER"); fi
           uv run --locked ddoffline "${args[@]}" > "$RUNNER_TEMP/signed/sign.json"
           cat "$RUNNER_TEMP/signed/sign.json"
-      - name: Publish to the current private repository
+      - name: Report verify-only result
+        if: github.event.inputs.mode != 'publish'
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/signed/sign.json" ]; then
+            jq '{channel, signer_sha256, apk_sha256, apk_size, manifest_sha256}' "$RUNNER_TEMP/signed/sign.json"
+          else
+            echo "unsigned verification-only build"
+          fi
+          echo "verify-only: skipped publishing"
+      - name: Publish to the current repository
+        if: github.event.inputs.mode == 'publish'
         env:
           CHANNEL: ${{ matrix.channel }}
           TAG: ${{ matrix.tag }}

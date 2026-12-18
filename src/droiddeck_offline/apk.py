@@ -24,7 +24,9 @@ from .errors import ConfigError, InspectionError
 from .models import BuildMetadata, Channel, Pin
 from .steam import render_valve_manifest
 
-_SIGNER_LINE = re.compile(r"Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})")
+_SIGNER_LINE = re.compile(
+    r"(?:Signer #\d+ certificate|V\d+(?:\.\d+)? Signer: certificate) SHA-256 digest:\s*([0-9a-fA-F]{64})"
+)
 _BADGING = re.compile(r"package: name='([^']+)' versionCode='(\d+)' versionName='([^']*)'")
 
 _KEY_FILE_SUFFIXES = (".p12", ".jks", ".keystore", ".pfx", ".pk8", ".pem", ".key")

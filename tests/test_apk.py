@@ -271,6 +271,11 @@ def test_parse_tool_outputs() -> None:
         "Signer #2 certificate SHA-256 digest: " + "b" * 64 + "\n"
     )
     assert parse_apksigner_certs(certs) == ("a" * 64, "b" * 64)
+    modern = (
+        "V3.0 Signer: certificate DN: CN=DroidDeck Offline Stable\n"
+        "V3.0 Signer: certificate SHA-256 digest: " + "c" * 64 + "\n"
+    )
+    assert parse_apksigner_certs(modern) == ("c" * 64,)
 
 
 def test_inspect_apk_verifies_package_assets_metadata_and_signer(tmp_path: Path) -> None:

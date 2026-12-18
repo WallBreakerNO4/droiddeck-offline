@@ -30,7 +30,6 @@ from .release import (
     prune_releases,
     publish_release,
     target_from_env,
-    verify_private_repo,
     watch_release_entries,
     write_release_materials,
 )
@@ -535,7 +534,6 @@ def cmd_publish(args: argparse.Namespace) -> int:
     target = _target()
     api = _gh_api(target.token)
     runner = _gh_run(target.token)
-    verify_private_repo(target.repo, api=api)
     if args.allow_unsigned and report.signer_sha256:
         raise ReleaseError("unsigned prerelease publishing requires an unsigned APK")
     signer = report.signer_sha256[0] if report.signer_sha256 else None
@@ -603,7 +601,6 @@ def cmd_prune(args: argparse.Namespace) -> int:
     target = _target()
     api = _gh_api(target.token)
     if args.dry_run:
-        verify_private_repo(target.repo, api=api)
         doomed = plan_retention(list_releases(target.repo, api=api), channels)
     else:
         doomed = prune_releases(target, channels, api=api, runner=_gh_run(target.token))
@@ -640,7 +637,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
     else:
         target = _target()
         api = _gh_api(target.token)
-        verify_private_repo(target.repo, api=api)
         releases = list_releases(target.repo, api=api)
         existing = watch_release_entries(releases)
         if args.pr:

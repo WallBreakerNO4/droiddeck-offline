@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "droiddeck-offline"
 version = "0.1.0"
-description = "Reproducible offline DroidDeck APK pipeline with private release automation"
+description = "Reproducible offline DroidDeck APK pipeline with release automation"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = []

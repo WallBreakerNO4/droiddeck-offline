@@ -19,7 +19,6 @@ from droiddeck_offline.release import (
     publish_release,
     release_notes,
     target_from_env,
-    verify_private_repo,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +35,7 @@ def test_target_uses_current_repository_and_builtin_token_only() -> None:
     env = _env()
     env.update({
         "DROIDDECK_OFFLINE_RELEASE_REPO": "someone/else",
-        "DROIDDECK_OFFLINE_RELEASE_CONFIRM": "private:someone/else",
+        "DROIDDECK_OFFLINE_RELEASE_CONFIRM": "confirm:someone/else",
         "DROIDDECK_OFFLINE_RELEASE_TOKEN": "must-not-be-used",
     })
     target = target_from_env(env)
@@ -53,33 +52,12 @@ def test_target_uses_current_repository_and_builtin_token_only() -> None:
         target_from_env({"GITHUB_REPOSITORY": "not a repo", "GH_TOKEN": TOKEN})
 
 
-def test_verify_private_repo_requires_confirmed_private_visibility() -> None:
-    assert verify_private_repo(TARGET, api=lambda path: {"private": True, "visibility": "private"})["private"] is True
-    for response in (
-        {"private": False, "visibility": "public"},
-        {"private": True, "visibility": "public"},
-        {"private": False, "visibility": "private"},
-        {"visibility": "private"},
-        {},
-    ):
-        with pytest.raises(ReleaseError):
-            verify_private_repo(TARGET, api=lambda path, r=response: r)  # type: ignore[misc]
-
-    def broken(path: str) -> dict[str, object]:
-        raise RuntimeError("404 not found")
-
-    with pytest.raises(ReleaseError):
-        verify_private_repo(TARGET, api=broken)
-
-
 class FakeGh:
     def __init__(
         self,
-        private: bool = True,
         releases: list[dict[str, object]] | None = None,
         pages: dict[int, list[dict[str, object]]] | None = None,
     ) -> None:
-        self.private = private
         self.releases = releases or []
         self.pages = pages
         self.calls: list[tuple[list[str], dict[str, str]]] = []
@@ -87,8 +65,6 @@ class FakeGh:
 
     def api(self, path: str) -> object:
         self.api_calls.append(path)
-        if path == f"repos/{TARGET}":
-            return {"private": self.private, "visibility": "private" if self.private else "public"}
         if path.startswith(f"repos/{TARGET}/releases"):
             if self.pages is not None:
                 query = parse_qs(urlsplit(path).query)
@@ -102,13 +78,13 @@ class FakeGh:
         return subprocess.CompletedProcess(["gh", *args], 0, "https://github.com/target/releases/tag/x\n", "")
 
 
-def test_publish_release_checks_current_private_repository(tmp_path: Path) -> None:
+def test_publish_release_uses_current_repository_with_builtin_token(tmp_path: Path) -> None:
     target = target_from_env(_env())
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"apk")
     notes = tmp_path / "notes.md"
     notes.write_text("notes", encoding="utf-8")
-    gh = FakeGh(private=True)
+    gh = FakeGh()
     publish_release(
         target,
         tag="offline-preview-20261217-aaaaaaaaaaaa",
@@ -119,21 +95,13 @@ def test_publish_release_checks_current_private_repository(tmp_path: Path) -> No
         api=gh.api,
         runner=gh.run,
     )
-    assert gh.api_calls[0] == f"repos/{TARGET}"
+    assert gh.api_calls[0] == f"repos/{TARGET}/releases?per_page=100&page=1"
     args, env = gh.calls[0]
     assert args[:3] == ["gh", "release", "create"]
     assert "--repo" in args and args[args.index("--repo") + 1] == SOURCE
     assert "--prerelease" in args
     assert env["GH_TOKEN"] == TOKEN
     assert TOKEN not in " ".join(args)
-    # Public repo is refused before any upload command runs.
-    public = FakeGh(private=False)
-    with pytest.raises(ReleaseError):
-        publish_release(
-            target, tag="x", title="x", notes_file=notes, files=[apk], channel=Channel.STABLE,
-            api=public.api, runner=public.run,
-        )
-    assert public.calls == []
 
 
 def test_unsigned_stable_release_is_always_a_non_latest_prerelease(tmp_path: Path) -> None:
@@ -142,7 +110,7 @@ def test_unsigned_stable_release_is_always_a_non_latest_prerelease(tmp_path: Pat
     apk.write_bytes(b"apk")
     notes = tmp_path / "notes.md"
     notes.write_text("UNSIGNED", encoding="utf-8")
-    gh = FakeGh(private=True)
+    gh = FakeGh()
     publish_release(
         target,
         tag="offline-stable-0.8.0085-2934f5b96a00",

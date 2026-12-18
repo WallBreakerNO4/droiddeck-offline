@@ -1,4 +1,4 @@
-"""Current private repository release safety, publishing, metadata and retention."""
+"""Current repository release safety, publishing, metadata and retention."""
 
 from __future__ import annotations
 
@@ -39,18 +39,6 @@ def target_from_env(environ: dict[str, str] | os._Environ[str]) -> ReleaseTarget
     if not REPO_RE.fullmatch(repo):
         raise ConfigError(f"invalid current repository name: {repo!r}")
     return ReleaseTarget(repo=repo, token=token)
-
-
-def verify_private_repo(repo: str, *, api: _API) -> dict[str, Any]:
-    try:
-        data = api(f"repos/{repo}")
-    except Exception as exc:
-        raise ReleaseError(f"cannot confirm release repository {repo} is private: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ReleaseError(f"unexpected GitHub response for {repo}")
-    if data.get("private") is not True or data.get("visibility") == "public":
-        raise ReleaseError(f"release repository {repo} is not confirmed private")
-    return data
 
 
 def list_releases(repo: str, *, api: _API) -> list[dict[str, Any]]:
@@ -213,7 +201,6 @@ def publish_release(
         if not path.is_file():
             raise ReleaseError(f"release file not found: {path}")
     with _publish_lock(target.repo):
-        verify_private_repo(target.repo, api=api)
         existing = list_releases(target.repo, api=api)
         if any((item.get("tagName") or item.get("tag_name")) == tag for item in existing):
             raise ReleaseError(f"release tag {tag} already exists in {target.repo}; refusing to overwrite")
@@ -238,7 +225,6 @@ def prune_releases(
     base_env: dict[str, str] | None = None,
     dry_run: bool = False,
 ) -> list[str]:
-    verify_private_repo(target.repo, api=api)
     releases = list_releases(target.repo, api=api)
     doomed = plan_retention(releases, channels)
     if dry_run:

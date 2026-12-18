@@ -32,4 +32,4 @@ class SigningError(OfflineError):
 
 
 class ReleaseError(OfflineError):
-    """Publishing to the private release repository is not allowed."""
+    """A release operation or validation failed."""
