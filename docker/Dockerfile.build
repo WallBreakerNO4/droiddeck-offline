@@ -1,0 +1,174 @@
+# Extract Ubuntu 24.04's clang-18/lld-18 (18.1.3) for lsfg-npu's pinned reproducible DSP library;
+# Debian bullseye/apt.llvm only offers 18.1.8, which produces a different pinned binary hash.
+FROM ubuntu:24.04 AS ubuntu-clang
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i -e 's|http://archive.ubuntu.com/ubuntu|http://mirrors.huaweicloud.com/ubuntu|g' \
+        -e 's|http://security.ubuntu.com/ubuntu|http://mirrors.huaweicloud.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang-18 lld-18 \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/ubuntu-clang/usr/lib \
+    && cp -a /usr/lib/llvm-18 /opt/ubuntu-clang/usr/lib/llvm-18 \
+    && { ldd /usr/lib/llvm-18/bin/clang; ldd /usr/lib/llvm-18/bin/lld; } \
+        | awk '$2 == "=>" {print $3} $1 ~ /^\// {print $1}' | sort -u > /tmp/ubuntu-clang-libs.txt \
+    && while read -r lib; do \
+        mkdir -p "/opt/ubuntu-clang$(dirname "$lib")"; \
+        cp -L "$lib" "/opt/ubuntu-clang$lib"; \
+    done < /tmp/ubuntu-clang-libs.txt
+
+# Builder image for the isolated offline APK build.
+#
+# Debian bullseye is intentional: upstream tools/linuxfs/build-x86-preloads.sh checks that
+# the x86 preload libraries need no glibc symbol newer than 2.31. The image provides the
+# Android SDK/NDK, JDK 17, Python/uv and the native cross toolchains that upstream
+# tools/build_local.sh expects. fake-docker executes the upstream inner compilation
+# commands directly in this disposable container; no host Docker socket is ever mounted
+# and no signing credentials are passed into the container.
+FROM debian:bullseye
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG ANDROID_CMD_TOOLS=13114758
+ARG ANDROID_NDK_VERSION=30.0.16248370
+ARG GO_VERSION=1.27.1
+ENV ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/30.0.16248370 \
+    JAVA_HOME=/opt/jdk17 \
+    RUSTUP_HOME=/opt/rust/rustup \
+    CARGO_HOME=/opt/rust/cargo \
+    PATH=/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/uv/bin:/opt/rust/cargo/bin:/usr/local/go/bin:/opt/jdk17/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    UV_INSTALL_DIR=/opt/uv \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Bullseye is archived now; keep the glibc 2.31 build environment for the x86 preloads.
+RUN dpkg --add-architecture arm64 \
+    && printf '%s\n' \
+        'deb [arch=amd64] http://archive.debian.org/debian bullseye main' \
+        'deb [arch=amd64] http://archive.debian.org/debian-security bullseye-security main' \
+        'deb [arch=arm64] http://archive.debian.org/debian bullseye main' \
+        'deb [arch=arm64] http://archive.debian.org/debian-security bullseye-security main' \
+        > /etc/apt/sources.list \
+    && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::ForceIPv4=true update \
+    && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+    bash binutils binutils-aarch64-linux-gnu build-essential ca-certificates cmake cpio \
+    curl file fontconfig gawk g++ g++-aarch64-linux-gnu gcc gcc-aarch64-linux-gnu \
+    gcc-10-multilib g++-10-multilib git libssl-dev libssl-dev:arm64 libstdc++6:arm64 \
+    libvulkan-dev mingw-w64 ninja-build openssl \
+    patch patchelf pkg-config protobuf-compiler python3 python3-venv qemu-user \
+    rpm2cpio tzdata unzip wget xz-utils zip zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+# LLVM 18 is not in bullseye; use the official bullseye LLVM repository for lsfg-npu's clang-18/lld-18.
+RUN mkdir -p /usr/share/keyrings \
+    && curl -4 -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm.asc \
+    && printf '%s\n' \
+        'deb [signed-by=/usr/share/keyrings/llvm.asc] http://apt.llvm.org/bullseye/ llvm-toolchain-bullseye-18 main' \
+        > /etc/apt/sources.list.d/llvm.list \
+    && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::ForceIPv4=true update \
+    && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+    clang-18 lld-18 \
+    && rm -rf /var/lib/apt/lists/*
+
+# JDK 17 for Android Gradle Plugin and sdkmanager.
+RUN curl -4 -fsSL https://repo.huaweicloud.com/openjdk/17.0.2/openjdk-17.0.2_linux-x64_bin.tar.gz -o /tmp/jdk.tar.gz \
+    && mkdir -p /opt/jdk17 && tar -xzf /tmp/jdk.tar.gz -C /opt/jdk17 --strip-components=1 && rm /tmp/jdk.tar.gz
+
+RUN mkdir -p /opt/android-sdk/cmdline-tools \
+    && curl -4 -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMD_TOOLS}_latest.zip" -o /tmp/cmdline-tools.zip \
+    && unzip -q /tmp/cmdline-tools.zip -d /opt/android-sdk/cmdline-tools \
+    && mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+    && rm /tmp/cmdline-tools.zip \
+    && yes | sdkmanager --licenses >/dev/null \
+    && sdkmanager "platforms;android-34" "build-tools;35.0.0" "build-tools;36.0.0" "platform-tools" "cmake;3.22.1" "ndk;${ANDROID_NDK_VERSION}" >/dev/null
+
+RUN curl -4 -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tar.gz \
+    && tar -xzf /tmp/go.tar.gz -C /usr/local && rm /tmp/go.tar.gz
+
+ARG UV_VERSION=0.13.9
+ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
+ARG RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+RUN mkdir -p /opt/rust/rustup /opt/rust/cargo \
+    && curl -4 -fsSL "${RUSTUP_UPDATE_ROOT}/dist/x86_64-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init \
+    && chmod 0755 /tmp/rustup-init \
+    && RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER}" RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT}" \
+        /tmp/rustup-init -y --no-modify-path --default-toolchain stable --profile minimal \
+    && rm /tmp/rustup-init \
+    && export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER}" RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT}" \
+    && /opt/rust/cargo/bin/rustup target add --toolchain stable aarch64-linux-android x86_64-pc-windows-gnu i686-pc-windows-gnu \
+    && /opt/rust/cargo/bin/rustup toolchain install 1.90.0 --profile minimal \
+    && /opt/rust/cargo/bin/rustup target add --toolchain 1.90.0 aarch64-unknown-linux-gnu \
+    && /opt/rust/cargo/bin/rustup toolchain install 1.99.0 --profile minimal \
+    && /opt/rust/cargo/bin/rustup target add --toolchain 1.99.0 aarch64-unknown-linux-gnu \
+    && /opt/rust/cargo/bin/cargo install cargo-ndk --locked \
+    && chmod -R a+rwX /opt/rust
+
+RUN mkdir -p /opt/uv/bin \
+    && curl -4 -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/uv.tar.gz \
+    && tar -xzf /tmp/uv.tar.gz -C /tmp \
+    && mv /tmp/uv-x86_64-unknown-linux-gnu/uv /tmp/uv-x86_64-unknown-linux-gnu/uvx /opt/uv/bin/ \
+    && rm -rf /tmp/uv.tar.gz /tmp/uv-x86_64-unknown-linux-gnu \
+    && uv python install 3.12 \
+    && chmod -R a+rX /opt/uv
+
+# Login shells (run_isolated_build.sh and upstream tools use bash -lc) reset PATH; keep the
+# shared non-root toolchains reachable without relying on /root.
+RUN printf '%s\n' \
+    'export ANDROID_HOME=/opt/android-sdk' \
+    'export ANDROID_SDK_ROOT=/opt/android-sdk' \
+    'export ANDROID_NDK_HOME=/opt/android-sdk/ndk/30.0.16248370' \
+    'export JAVA_HOME=/opt/jdk17' \
+    'export RUSTUP_HOME=/opt/rust/rustup' \
+    'export CARGO_HOME=/opt/rust/cargo' \
+    'export UV_INSTALL_DIR=/opt/uv' \
+    'export UV_PYTHON_INSTALL_DIR=/opt/uv/python' \
+    'export PATH=/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/uv/bin:/opt/rust/cargo/bin:/usr/local/go/bin:/opt/jdk17/bin:$PATH' \
+    > /etc/profile.d/ddoffline-toolchains.sh \
+    && chmod 0644 /etc/profile.d/ddoffline-toolchains.sh
+
+# Bullseye's glibc syscall tables predate syscalls used by the upstream preload fastpath.
+RUN for header in /usr/aarch64-linux-gnu/include/bits/syscall.h /usr/include/x86_64-linux-gnu/bits/syscall.h; do \
+        if [ -f "$header" ]; then \
+            printf '\n#ifndef SYS_close_range\n#define SYS_close_range 436\n#endif\n#ifndef SYS_openat2\n#define SYS_openat2 437\n#endif\n#ifndef SYS_pidfd_getfd\n#define SYS_pidfd_getfd 438\n#endif\n#ifndef SYS_faccessat2\n#define SYS_faccessat2 439\n#endif\n#ifndef SYS_futex_waitv\n#define SYS_futex_waitv 449\n#endif\n' >> "$header"; \
+        fi; \
+    done
+
+# Bullseye's libvulkan-dev headers are too old for the upstream xclipse layer; install the
+# same Vulkan-Headers release the upstream CI/Ubuntu 24.04 build uses.
+ARG VULKAN_HEADERS_VERSION=1.3.275
+RUN curl -4 -fsSL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VULKAN_HEADERS_VERSION}.tar.gz" -o /tmp/vulkan-headers.tar.gz \
+    && mkdir -p /tmp/vulkan-headers \
+    && tar -xzf /tmp/vulkan-headers.tar.gz -C /tmp/vulkan-headers --strip-components=1 \
+    && rm -rf /usr/include/vulkan /usr/include/vk_video \
+    && cp -a /tmp/vulkan-headers/include/vulkan /usr/include/vulkan \
+    && cp -a /tmp/vulkan-headers/include/vk_video /usr/include/vk_video \
+    && chmod -R a+rX /usr/include/vulkan /usr/include/vk_video \
+    && rm -rf /tmp/vulkan-headers /tmp/vulkan-headers.tar.gz
+
+# Upstream build_local.sh expects Docker for its cross-compilation steps. This shim runs
+# those scripts natively against the toolchains already present in this image.
+COPY docker/fake-docker.py /usr/local/bin/docker
+RUN chmod 0755 /usr/local/bin/docker
+
+# Bullseye's cmake 3.18 is too old for the upstream Fossilize/SPIRV-Tools build; use the
+# Android SDK cmake 3.22.1 already installed in the image via the default PATH directory.
+RUN ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/asm \
+    && ln -sf /opt/android-sdk/cmake/3.22.1/bin/cmake /usr/local/bin/cmake \
+    && ln -sf /opt/android-sdk/cmake/3.22.1/bin/ctest /usr/local/bin/ctest \
+    && ln -sf /opt/android-sdk/cmake/3.22.1/bin/cpack /usr/local/bin/cpack \
+    && cmake --version
+
+COPY --from=ubuntu-clang /opt/ubuntu-clang /opt/ubuntu-clang
+RUN patchelf --set-interpreter /opt/ubuntu-clang/lib64/ld-linux-x86-64.so.2 \
+        --force-rpath \
+        --set-rpath '$ORIGIN/../lib:/opt/ubuntu-clang/lib/x86_64-linux-gnu:/opt/ubuntu-clang/usr/lib/x86_64-linux-gnu' \
+        /opt/ubuntu-clang/usr/lib/llvm-18/bin/clang /opt/ubuntu-clang/usr/lib/llvm-18/bin/lld \
+    && for lib in /opt/ubuntu-clang/lib/x86_64-linux-gnu/*.so*; do ln -sf "$lib" /opt/ubuntu-clang/usr/lib/llvm-18/lib/; done \
+    && chmod -R a+rX /opt/ubuntu-clang \
+    && ln -sf /opt/ubuntu-clang/usr/lib/llvm-18/bin/clang /usr/local/bin/clang-18 \
+    && ln -sf /opt/ubuntu-clang/usr/lib/llvm-18/bin/clang++ /usr/local/bin/clang++-18 \
+    && ln -sf /opt/ubuntu-clang/usr/lib/llvm-18/bin/lld /usr/local/bin/ld.lld-18 \
+    && ln -sf /opt/ubuntu-clang/usr/lib/llvm-18/bin/lld /usr/local/bin/ld.lld \
+    && clang++-18 --version
+
+WORKDIR /repo

@@ -1,0 +1,108 @@
+diff --git a/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt b/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt
+index e26bce3b2..6bad81d6f 100644
+--- a/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt
++++ b/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt
+@@ -3980,8 +3980,10 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+         if (com.droiddeck.launcher.session.SessionSnapshots.any(this)) return
+         if (installed != null) com.droiddeck.launcher.runtime.RuntimeAutoUpdate.seed(this)
+         if (release.version == installed) return
+-        if (installed == null && (OfflineMode.enabled(this) || !com.droiddeck.launcher.core.DeviceSupport.canDraw(this) ||
+-                !com.droiddeck.launcher.frontend.AutoComponents.online(this) || com.droiddeck.launcher.frontend.AutoComponents.firstRunHeldBack(this))) return
++        if (installed == null && ((OfflineMode.enabled(this) && !BuildConfig.OFFLINE_BUILD) ||
++                !com.droiddeck.launcher.core.DeviceSupport.canDraw(this) ||
++                ((!com.droiddeck.launcher.frontend.AutoComponents.online(this) ||
++                    com.droiddeck.launcher.frontend.AutoComponents.firstRunHeldBack(this)) && !BuildConfig.OFFLINE_BUILD))) return
+         if (com.droiddeck.launcher.runtime.RuntimeAutoUpdate.claim(this, installed, release.version)) {
+             Log.i(TAG, "runtime: installing ${release.version} over ${installed ?: "nothing"} by itself")
+             if (installed == null) protons.prefetchOwn()
+@@ -3990,7 +3992,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+     }
+ 
+     private fun checkCatalog() {
+-        val release = LinuxRuntimeInstaller.fetchRelease()
++        val release = LinuxRuntimeInstaller.fetchRelease(this)
+         Log.i(TAG, "catalog: " + (release?.version ?: "unreachable"))
+         ui.post {
+             if (release == null) return@post
+diff --git a/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt b/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt
+index 295f5bfb4..4a045a92b 100644
+--- a/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt
++++ b/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt
+@@ -3213,7 +3213,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+     }
+ 
+     private fun installRuntime(): String? {
+-        val release = com.droiddeck.launcher.runtime.LinuxRuntimeInstaller.fetchRelease()
++        val release = com.droiddeck.launcher.runtime.LinuxRuntimeInstaller.fetchRelease(this)
+         if (release == null) {
+             SessionEvents.record("runtime.failed", mapOf("step" to "catalog", "reason" to com.droiddeck.launcher.runtime.LinuxRuntimeInstaller.catalogError()))
+             return getString(R.string.session_runtime_catalog_unreachable)
+diff --git a/app/src/main/java/com/droiddeck/launcher/core/AddonPack.kt b/app/src/main/java/com/droiddeck/launcher/core/AddonPack.kt
+index 2008a8852..8eb67842d 100644
+--- a/app/src/main/java/com/droiddeck/launcher/core/AddonPack.kt
++++ b/app/src/main/java/com/droiddeck/launcher/core/AddonPack.kt
+@@ -107,10 +107,10 @@ internal class AddonPack(
+         val root = root(context).apply { mkdirs() }
+         val archive = File(root, "$sha256.tar.zst")
+         val problems = mutableListOf<String>()
+-        val downloaded = bundled(context, archive) || urls.any { url ->
++        val downloaded = bundled(context, archive) || (!BuildConfig.OFFLINE_BUILD && urls.any { url ->
+             Downloader.downloadFile(url, archive, true, sha256) { p -> mutableState.value = State.Downloading(p.coerceIn(0f, 1f)) }
+                 .also { if (!it) { archive.delete(); Downloader.lastFailure()?.let(problems::add) } }
+-        }
++        })
+         if (!downloaded) {
+             failure = problems.joinToString("; ").ifEmpty { "download failed" }
+             return false
+diff --git a/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java b/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java
+index e729ec76d..03dc375da 100644
+--- a/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java
++++ b/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java
+@@ -109,7 +109,14 @@ public final class LinuxRuntimeInstaller {
+     }
+ 
+     public static Release fetchRelease() {
+-        return fetchRelease(catalogUrl());
++        return catalogFailed("the offline runtime bundle needs a context");
++    }
++
++    public static Release fetchRelease(Context context) {
++        CATALOG_ERROR.remove();
++        Release bundled = com.droiddeck.launcher.offline.OfflineBundle.rootfsRelease(context);
++        if (bundled != null) return bundled;
++        return catalogFailed("the bundled runtime is missing from the APK");
+     }
+ 
+     public static String catalogError() { return CATALOG_ERROR.get(); }
+@@ -388,15 +395,23 @@ public final class LinuxRuntimeInstaller {
+                 return fail("Cannot download proot", AddonPack.PROOT.getFailure());
+             if (!AddonPack.DIRECTAUDIO.await(context, () -> true, packProgress(listener, downloading)))
+                 return fail("Cannot download DirectAudio", AddonPack.DIRECTAUDIO.getFailure());
+-            boolean ok = Downloader.downloadFile(release.url, archive, true, release.sha256, (fraction) -> {
+-                if (listener != null) {
+-                    listener.onProgress(Step.DOWNLOADING, downloading,
+-                            fraction < 0 ? -1 : Math.round(fraction * 100f));
++            boolean ok;
++            if (release.url != null && release.url.startsWith("offline://")) {
++                ok = com.droiddeck.launcher.offline.OfflineBundle.copyRootfs(context, archive, (stage, percent) -> {
++                    if (listener != null) listener.onProgress(Step.DOWNLOADING, downloading, percent);
++                });
++                if (!ok) return fail("Cannot unpack the bundled runtime", "the APK copy is incomplete or corrupt");
++            } else {
++                ok = Downloader.downloadFile(release.url, archive, true, release.sha256, (fraction) -> {
++                    if (listener != null) {
++                        listener.onProgress(Step.DOWNLOADING, downloading,
++                                fraction < 0 ? -1 : Math.round(fraction * 100f));
++                    }
++                });
++                if (!ok) {
++                    keepPartial = true;
++                    return fail("Cannot download the runtime", Downloader.lastFailure());
+                 }
+-            });
+-            if (!ok) {
+-                keepPartial = true;
+-                return fail("Cannot download the runtime", Downloader.lastFailure());
+             }
+ 
+             if (listener != null) listener.onProgress(Step.VERIFYING, context.getString(R.string.rtinst_verifying), -1);

@@ -1,0 +1,92 @@
+diff --git a/app/src/main/java/com/droiddeck/launcher/update/AppUpdates.kt b/app/src/main/java/com/droiddeck/launcher/update/AppUpdates.kt
+index 3540448b6..d6d929eda 100644
+--- a/app/src/main/java/com/droiddeck/launcher/update/AppUpdates.kt
++++ b/app/src/main/java/com/droiddeck/launcher/update/AppUpdates.kt
+@@ -121,6 +121,10 @@ object AppUpdates {
+     @Volatile private var releaseSigned = BuildConfig.CI_BUILD
+ 
+     fun init(context: Context) {
++        if (BuildConfig.OFFLINE_BUILD) {
++            releaseSigned = false
++            return
++        }
+         releaseSigned = runCatching {
+             signers(context).any { it.equals(BuildConfig.RELEASE_SIGNER, ignoreCase = true) }
+         }.getOrDefault(BuildConfig.CI_BUILD)
+@@ -149,7 +153,7 @@ object AppUpdates {
+         BuildConfig.PR_NUMBER,
+         BuildConfig.VERSION_NAME,
+         BuildConfig.VERSION_CODE,
+-        releaseSigned,
++        if (BuildConfig.OFFLINE_BUILD) false else releaseSigned,
+         BuildConfig.COMMIT_TIME,
+         nonAdrenoTest = BuildConfig.BUILD_LABEL.contains("non-adreno"),
+     )
+@@ -181,7 +185,7 @@ object AppUpdates {
+     }
+ 
+     fun hasUpdate(catalog: Catalog?, follow: Follow): Boolean {
+-        if (catalog == null) return false
++        if (BuildConfig.OFFLINE_BUILD || catalog == null) return false
+         val me = installed()
+         val r = release(catalog, follow) ?: return false
+         return me.updatable && offer(catalog, follow, me) == Offer.UPDATE && installBlock(r, me) == null
+@@ -310,6 +314,7 @@ object AppUpdates {
+ 
+     fun refresh(context: Context): Catalog {
+         val checkedAt = System.currentTimeMillis()
++        if (BuildConfig.OFFLINE_BUILD) return Catalog(null, null, emptyList(), checkedAt)
+         val published = JSONObject(get(context, "$CATALOG_URL?checked=$checkedAt"))
+         val catalog = try {
+             readPublishedCatalog(published, context.packageName, checkedAt)
+diff --git a/app/src/main/java/com/droiddeck/launcher/update/SelfInstaller.kt b/app/src/main/java/com/droiddeck/launcher/update/SelfInstaller.kt
+index 72cd5721e..2d2dc4c72 100644
+--- a/app/src/main/java/com/droiddeck/launcher/update/SelfInstaller.kt
++++ b/app/src/main/java/com/droiddeck/launcher/update/SelfInstaller.kt
+@@ -27,6 +27,7 @@ object SelfInstaller {
+         Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+ 
+     fun download(context: Context, apk: AppUpdates.Apk, progress: (Int) -> Unit): File {
++        if (BuildConfig.OFFLINE_BUILD) throw IOException("App updates are disabled in this offline build")
+         val dir = File(context.cacheDir, "updates")
+         dir.listFiles()?.forEach { if (it.name != apk.name) FileUtils.delete(it) }
+         dir.mkdirs()
+@@ -49,6 +50,7 @@ object SelfInstaller {
+     }
+ 
+     private fun validateDownloaded(context: Context, file: File, apk: AppUpdates.Apk) {
++        if (BuildConfig.OFFLINE_BUILD) throw IOException("App updates are disabled in this offline build")
+         if (apk.packageName != context.packageName) {
+             throw IOException(context.getString(R.string.selfinst_wrong_package, apk.packageName, context.packageName))
+         }
+@@ -92,6 +94,7 @@ object SelfInstaller {
+ 
+     fun install(context: Context, apk: File, packageName: String = context.packageName, action: String = ACTION_STATUS,
+                 onSession: (Int) -> Unit = {}) {
++        if (BuildConfig.OFFLINE_BUILD) throw IOException("App updates are disabled in this offline build")
+         val installer = context.packageManager.packageInstaller
+         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+             setAppPackageName(packageName)
+diff --git a/app/src/main/java/com/droiddeck/launcher/update/UpdateWatch.kt b/app/src/main/java/com/droiddeck/launcher/update/UpdateWatch.kt
+index 4c85c6a5d..da9b3f5ec 100644
+--- a/app/src/main/java/com/droiddeck/launcher/update/UpdateWatch.kt
++++ b/app/src/main/java/com/droiddeck/launcher/update/UpdateWatch.kt
+@@ -37,6 +37,10 @@ class UpdateWatch : JobService() {
+ 
+         fun sync(context: Context, follow: AppUpdates.Follow, current: AppUpdates.Release? = null) {
+             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
++            if (com.droiddeck.launcher.BuildConfig.OFFLINE_BUILD) {
++                scheduler.cancel(JOB_ID)
++                return
++            }
+             if (follow.channel != AppUpdates.Channel.TEST) {
+                 scheduler.cancel(JOB_ID)
+                 return
+@@ -58,6 +62,7 @@ class UpdateWatch : JobService() {
+ 
+ 
+         internal fun check(context: Context) {
++            if (com.droiddeck.launcher.BuildConfig.OFFLINE_BUILD) return
+             val catalog = AppUpdates.refresh(context)
+             val follow = AppUpdates.follow(context, catalog)
+             if (follow.channel != AppUpdates.Channel.TEST) return

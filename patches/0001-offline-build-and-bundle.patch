@@ -1,0 +1,319 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 2d3faaa8b..649122507 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -4,6 +4,19 @@ plugins {
+ apply plugin: 'kotlin-android'
+ apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+ 
++def offlineBuild = (providers.environmentVariable('DROIDDECK_OFFLINE_BUILD').getOrNull() ?: 'false') == 'true'
++def offlineChannel = providers.environmentVariable('DROIDDECK_OFFLINE_CHANNEL').getOrNull() ?: 'stable'
++def offlineApplicationId = providers.environmentVariable('DROIDDECK_OFFLINE_APPLICATION_ID').getOrNull() ?: 'com.droiddeck.offline'
++def offlineVersionName = providers.environmentVariable('DROIDDECK_VERSION_NAME').getOrNull()
++def offlineVersionCode = providers.environmentVariable('DROIDDECK_VERSION_CODE').getOrNull()
++def offlineTag = providers.environmentVariable('DROIDDECK_BUILD_TAG').getOrNull() ?: ''
++if (offlineBuild && (offlineVersionName == null || offlineVersionName.trim().isEmpty() ||
++        offlineVersionCode == null || !offlineVersionCode.isInteger() || offlineVersionCode.toInteger() <= 0)) {
++    throw new GradleException("offline build needs DROIDDECK_VERSION_NAME and a positive DROIDDECK_VERSION_CODE")
++}
++def resolvedVersionName = offlineVersionName ?: 'dev'
++def resolvedVersionCode = offlineVersionCode ? offlineVersionCode.toInteger() : 1
++
+ def localBuildOptions = new Properties()
+ def localBuildOptionsFile = rootProject.layout.projectDirectory.file('local.properties')
+ if (localBuildOptionsFile.asFile.exists()) {
+@@ -104,6 +117,6 @@ def addonPacks = ['proot', 'directaudio', 'tracking', 'xbox', 'comet', 'butler', 'powervr', 'ubisoft', 'rockstar', 'dirt', 'epic', 'upscale', 'machlator'].collectEntries { name ->
+     def pack = file("build/packs/${name}.tar.zst")
+     if (!pack.isFile()) {
+-        if (ciBuild && !unitTestsOnly) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")
++        if (ciBuild && !unitTestsOnly && !offlineBuild) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")
+         if (name == 'proot' && prootPackPin.PROOT_PACK_SHA256) {
+             return [(name): [sha256: prootPackPin.PROOT_PACK_SHA256, size: (prootPackPin.PROOT_PACK_SIZE ?: '0') as long]]
+         }
+@@ -138,11 +151,11 @@ android {
+         .asText.get().readLines().find { it.startsWith('CI_ANDROID_NDK_VERSION=') }.split('=', 2)[1].trim()
+ 
+     defaultConfig {
+-        applicationId "com.droiddeck.launcher"
++        applicationId offlineApplicationId
+         minSdkVersion 26
+         targetSdkVersion 34
+-        versionCode 22
+-        versionName "0.8.0085"
++        versionCode resolvedVersionCode
++        versionName resolvedVersionName
+         buildConfigField "String", "BUILD_LABEL", "\"${escapedBuildLabel}\""
+         buildConfigField "String", "SOURCE_COMMIT", "\"${sourceCommit}\""
+         buildConfigField "int", "PR_NUMBER", "${prNumber}"
+@@ -152,6 +165,9 @@ android {
+         buildConfigField "boolean", "VELA_NPU_BRIDGE", "${!velaNpuDir.isEmpty()}"
+         buildConfigField "String", "RELEASE_SIGNER", "\"${releaseSigner}\""
+         buildConfigField "long", "COMMIT_TIME", "${commitTime}L * 1000L"
++        buildConfigField "boolean", "OFFLINE_BUILD", "${offlineBuild}"
++        buildConfigField "String", "OFFLINE_CHANNEL", "\"${escapeJava(offlineChannel)}\""
++        buildConfigField "String", "OFFLINE_TAG", "\"${escapeJava(offlineTag)}\""
+         buildConfigField "String", "UPDATE_CATALOG_BRANCH", "\"${(System.getenv("DROIDDECK_UPDATE_CATALOG_BRANCH") ?: "main").with { it ==~ /[A-Za-z0-9._-]+/ ? it : "main" }}\""
+         buildConfigField "String", "VARIANT_SUFFIXES", "\"${variantSuffixes}\""
+         buildConfigField "String", "SGDB_API_KEY", "\"${System.getenv("SGDB_API_KEY") ?: project.findProperty("sgdbApiKey") ?: ""}\""
+@@ -209,7 +225,6 @@ android {
+         }
+         release {
+             minifyEnabled false
+-            signingConfig signingConfigs.testkey
+         }
+     }
+ 
+@@ -217,6 +222,7 @@ android {
+ 
+     androidResources {
+         ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:<dir>droiddeck-xbox:<dir>droiddeck-comet:<dir>droiddeck-ubisoft:<dir>droiddeck-rockstar:<dir>droiddeck-dirt:<dir>droiddeck-epic:<dir>droiddeck-upscale:<dir>directaudio:<dir>hybris'
++        noCompress += ['zip', 'gz', 'gzip', 'zst', 'xz', 'tar']
+     }
+ 
+     packagingOptions {
+@@ -334,7 +340,7 @@ def stageGogNotices = tasks.register('stageGogNotices', Copy) {
+ android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('gogNotices'))
+ tasks.named('preBuild').configure { dependsOn(stageGogNotices) }
+ 
+-if (!ciBuild) {
++if (!ciBuild || offlineBuild) {
+     def stageLocalPacks = tasks.register('stageLocalPacks', Sync) {
+         from(layout.buildDirectory.dir('packs')) { include '*.tar.zst' }
+         into(layout.buildDirectory.dir('localPackAssets/packs'))
+diff --git a/app/src/main/java/com/droiddeck/launcher/offline/OfflineBundle.kt b/app/src/main/java/com/droiddeck/launcher/offline/OfflineBundle.kt
+new file mode 100644
+index 000000000..d9a9930a1
+--- /dev/null
++++ b/app/src/main/java/com/droiddeck/launcher/offline/OfflineBundle.kt
+@@ -0,0 +1,231 @@
++package com.droiddeck.launcher.offline
++
++import android.content.Context
++import android.util.Log
++import com.droiddeck.launcher.runtime.LinuxRuntimeInstaller
++import org.json.JSONObject
++import java.io.File
++import java.io.FileOutputStream
++import java.io.IOException
++import java.security.MessageDigest
++
++/**
++ * Resources shipped inside the offline APK. The upstream installers still own verification,
++ * unpacking, install markers and recovery; this object only stages the verified bytes.
++ */
++object OfflineBundle {
++    private const val TAG = "OfflineBundle"
++    private const val MANIFEST_ASSET = "offline/manifest.json"
++    private const val STAGED_STEAM = "offline/steam"
++    private const val MARKER = ".ready"
++    private val lock = Any()
++
++    fun interface Progress {
++        fun onProgress(stage: String, percent: Int)
++    }
++
++    data class Resource(
++        val id: String,
++        val version: String,
++        val asset: String,
++        val file: String,
++        val sha256: String,
++        val size: Long,
++        val tag: String = "",
++        val dir: String = "",
++    )
++
++    data class SteamPart(val block: String, val file: String, val asset: String, val sha256: String, val size: Long)
++
++    data class Steam(
++        val channel: String,
++        val manifestName: String,
++        val manifestAsset: String,
++        val manifestSha256: String,
++        val version: String,
++        val parts: List<SteamPart>,
++    )
++
++    private fun manifest(context: Context): JSONObject? = runCatching {
++        context.assets.open(MANIFEST_ASSET).use { input ->
++            JSONObject(input.readBytes().toString(Charsets.UTF_8))
++        }
++    }.onFailure { Log.w(TAG, "cannot read $MANIFEST_ASSET", it) }.getOrNull()
++
++    private fun resource(context: Context, key: String): Resource? {
++        val obj = manifest(context)?.optJSONObject(key) ?: return null
++        return Resource(
++            id = obj.optString("id", key),
++            version = obj.optString("version"),
++            asset = obj.optString("asset"),
++            file = obj.optString("file"),
++            sha256 = obj.optString("sha256"),
++            size = obj.optLong("size", 0L),
++            tag = obj.optString("tag"),
++            dir = obj.optString("dir"),
++        ).takeIf { it.asset.isNotEmpty() && it.sha256.isNotEmpty() && it.size > 0 }
++    }
++
++    @JvmStatic
++    fun rootfsRelease(context: Context): LinuxRuntimeInstaller.Release? {
++        val item = resource(context, "rootfs") ?: return null
++        return LinuxRuntimeInstaller.Release(item.version, "offline://" + item.asset, item.sha256, item.size)
++    }
++
++    @JvmStatic
++    fun proton(context: Context): Resource? = resource(context, "proton")
++
++    @JvmStatic
++    fun steam(context: Context): Steam? {
++        val obj = manifest(context)?.optJSONObject("steam") ?: return null
++        val parts = obj.optJSONArray("parts") ?: return null
++        val parsed = ArrayList<SteamPart>(parts.length())
++        for (index in 0 until parts.length()) {
++            val part = parts.optJSONObject(index) ?: return null
++            parsed.add(
++                SteamPart(
++                    block = part.optString("block"),
++                    file = part.optString("file"),
++                    asset = part.optString("asset"),
++                    sha256 = part.optString("sha256"),
++                    size = part.optLong("size", 0L),
++                )
++            )
++        }
++        if (parsed.isEmpty()) return null
++        return Steam(
++            channel = obj.optString("channel"),
++            manifestName = obj.optString("manifest_name"),
++            manifestAsset = obj.optString("manifest_asset"),
++            manifestSha256 = obj.optString("manifest_sha256"),
++            version = obj.optString("version"),
++            parts = parsed,
++        )
++    }
++
++    private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
++
++    private fun copyAsset(
++        context: Context,
++        asset: String,
++        dest: File,
++        sha256: String,
++        size: Long,
++        stage: String,
++        progress: Progress?,
++    ): Boolean {
++        val parent = dest.parentFile ?: return false
++        parent.mkdirs()
++        val part = File(parent, ".${dest.name}.part-${System.nanoTime()}")
++        try {
++            val hasher = MessageDigest.getInstance("SHA-256")
++            var total = 0L
++            var lastPercent = -1
++            context.assets.open(asset).use { input ->
++                FileOutputStream(part).use { output ->
++                    val buffer = ByteArray(1 shl 16)
++                    while (true) {
++                        val read = input.read(buffer)
++                        if (read < 0) break
++                        output.write(buffer, 0, read)
++                        hasher.update(buffer, 0, read)
++                        total += read
++                        if (progress != null && size > 0) {
++                            val percent = ((total * 100) / size).toInt().coerceIn(0, 100)
++                            if (percent != lastPercent) {
++                                lastPercent = percent
++                                progress.onProgress(stage, percent)
++                            }
++                        }
++                    }
++                    output.fd.sync()
++                }
++            }
++            if (total != size) throw IOException("size mismatch for $asset: expected $size, got $total")
++            val actual = hex(hasher.digest())
++            if (!actual.equals(sha256, ignoreCase = true)) throw IOException("checksum mismatch for $asset")
++            java.nio.file.Files.move(
++                part.toPath(), dest.toPath(),
++                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
++            )
++            return true
++        } catch (e: Exception) {
++            Log.w(TAG, "copy $asset failed: $e")
++            part.delete()
++            dest.delete()
++            return false
++        }
++    }
++
++    @JvmStatic
++    fun copyRootfs(context: Context, dest: File, progress: Progress?): Boolean {
++        val item = resource(context, "rootfs") ?: return false
++        return copyAsset(context, item.asset, dest, item.sha256, item.size, "rootfs", progress)
++    }
++
++    fun copyProton(context: Context, dest: File, progress: Progress?): Boolean {
++        val item = proton(context) ?: return false
++        return copyAsset(context, item.asset, dest, item.sha256, item.size, "proton", progress)
++    }
++
++    @JvmStatic
++    @Throws(IOException::class)
++    fun prepareSteamAssets(context: Context): File {
++        val steam = steam(context) ?: throw IOException("the offline Steam bundle is missing")
++        synchronized(lock) {
++            val base = File(context.filesDir, "offline")
++            val dir = File(base, "steam")
++            val expected = buildString {
++                append(steam.manifestSha256).append(':').append(steam.manifestName)
++                for (part in steam.parts) append(':').append(part.sha256)
++            }
++            val marker = File(dir, MARKER)
++            if (marker.isFile && marker.readText().trim() == expected &&
++                File(dir, steam.manifestName).isFile &&
++                steam.parts.all { val file = File(dir, it.file); file.isFile && file.length() == it.size }
++            ) {
++                return dir
++            }
++            val staging = File(base, "steam.new")
++            staging.deleteRecursively()
++            if (!staging.mkdirs()) throw IOException("cannot create $staging")
++            try {
++                val manifest = context.assets.open(steam.manifestAsset).use { it.readBytes() }
++                val manifestDigest = hex(MessageDigest.getInstance("SHA-256").digest(manifest))
++                if (!manifestDigest.equals(steam.manifestSha256, ignoreCase = true)) {
++                    throw IOException("bundled Steam manifest checksum mismatch")
++                }
++                File(staging, steam.manifestName).writeBytes(manifest)
++                File(staging, "channel").writeText(steam.channel)
++                for (part in steam.parts) {
++                    if (!copyAsset(context, part.asset, File(staging, part.file), part.sha256, part.size, "steam", null)) {
++                        throw IOException("cannot copy bundled Steam package ${part.file}")
++                    }
++                }
++                File(staging, MARKER).writeText(expected)
++                val old = File(base, "steam.old")
++                old.deleteRecursively()
++                if (dir.exists() && !dir.renameTo(old)) throw IOException("cannot stage $dir")
++                if (!staging.renameTo(dir)) {
++                    if (old.isDirectory) old.renameTo(dir)
++                    throw IOException("cannot move Steam packages into place")
++                }
++                old.deleteRecursively()
++                return dir
++            } catch (e: Exception) {
++                staging.deleteRecursively()
++                throw if (e is IOException) e else IOException(e)
++            }
++        }
++    }
++
++    @JvmStatic
++    fun invalidateSteamAssets(context: Context) {
++        File(context.filesDir, "$STAGED_STEAM/$MARKER").delete()
++    }
++
++    @JvmStatic
++    fun clearSteamAssets(context: Context) {
++        File(context.filesDir, STAGED_STEAM).deleteRecursively()
++    }
++}

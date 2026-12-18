@@ -1,0 +1,187 @@
+name: Offline release watch
+
+on:
+  schedule:
+    # Check the official stable release every 6 hours.
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Open DroidDeck pull request number to build as the isolated tests variant"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-release
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Plan deduplicated offline builds
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      actions: ${{ steps.plan.outputs.actions }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - name: Sync locked environment
+        run: uv sync --locked
+      - name: Plan build matrix
+        id: plan
+        env:
+          PR_INPUT: ${{ github.event.inputs.pr }}
+          DROIDDECK_OFFLINE_RELEASE_REPO: ${{ vars.DDOFFLINE_RELEASE_REPO }}
+          DROIDDECK_OFFLINE_RELEASE_CONFIRM: ${{ vars.DDOFFLINE_RELEASE_CONFIRM }}
+          DROIDDECK_OFFLINE_RELEASE_TOKEN: ${{ secrets.DDOFFLINE_RELEASE_TOKEN }}
+          DROIDDECK_OFFLINE_SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(watch)
+          if [ -n "${PR_INPUT:-}" ]; then
+            [[ "$PR_INPUT" =~ ^[1-9][0-9]*$ ]] || { echo "invalid pr input" >&2; exit 2; }
+            args+=(--pr "$PR_INPUT")
+          fi
+          uv run --locked ddoffline "${args[@]}" > "$RUNNER_TEMP/plan.json"
+          count=$(jq 'length' "$RUNNER_TEMP/plan.json")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          {
+            echo "actions<<EOF"
+            jq -c '{include: .}' "$RUNNER_TEMP/plan.json"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/plan.json"
+
+  publish:
+    name: Build, sign and publish ${{ matrix.channel }}
+    needs: watch
+    if: needs.watch.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    # Environment names come from config/channels.json:
+    # offline-stable, offline-preview and offline-tests. offline-tests MUST require
+    # manual reviewers in GitHub repository settings; its signing secrets are isolated
+    # from the stable and preview keys, and its build step receives no secrets.
+    environment: ${{ matrix.environment }}
+    # Serialize publish jobs (including matrix siblings) so first-release signer isolation checks
+    # cannot race between channels using the same certificate.
+    concurrency:
+      group: offline-publish
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.watch.outputs.actions) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - name: Sync locked environment
+        run: uv sync --locked
+      - name: Build inside disposable container without secrets
+        env:
+          DDOFFLINE_BUILDER_IMAGE: ${{ vars.DDOFFLINE_BUILDER_IMAGE }}
+          DDOFFLINE_BUILD_COMMAND: ${{ vars.DDOFFLINE_BUILD_COMMAND }}
+          CHANNEL: ${{ matrix.channel }}
+          PACKAGE: ${{ matrix.package }}
+          COMMIT: ${{ matrix.commit }}
+          TAG: ${{ matrix.tag }}
+          UPSTREAM_TAG: ${{ matrix.upstream_tag }}
+          VERSION: ${{ matrix.version }}
+          VERSION_CODE: ${{ matrix.version_code }}
+          PR: ${{ matrix.pr }}
+        run: |
+          set -euo pipefail
+          args=(
+            --channel "$CHANNEL" --package "$PACKAGE" --commit "$COMMIT" --tag "$TAG"
+            --pr "${PR:-0}" --work-dir "$RUNNER_TEMP/work" --cache-dir "$RUNNER_TEMP/cache" --out-dir "$RUNNER_TEMP/out"
+          )
+          if [ -n "${UPSTREAM_TAG:-}" ]; then args+=(--upstream-tag "$UPSTREAM_TAG"); fi
+          if [ -n "${VERSION:-}" ]; then args+=(--version "$VERSION"); fi
+          if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
+          if [ "${PR:-0}" != "0" ]; then args+=(--ref "refs/pull/$PR/head"); fi
+          bash scripts/run_isolated_build.sh "${args[@]}"
+      - name: Sign APK with the channel's isolated key
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          TAG: ${{ matrix.tag }}
+          COMMIT: ${{ matrix.commit }}
+          UPSTREAM_TAG: ${{ matrix.upstream_tag }}
+          VERSION: ${{ matrix.version }}
+          VERSION_CODE: ${{ matrix.version_code }}
+          PR: ${{ matrix.pr }}
+          DROIDDECK_OFFLINE_RELEASE_REPO: ${{ vars.DDOFFLINE_RELEASE_REPO }}
+          DROIDDECK_OFFLINE_RELEASE_CONFIRM: ${{ vars.DDOFFLINE_RELEASE_CONFIRM }}
+          DROIDDECK_OFFLINE_RELEASE_TOKEN: ${{ secrets.DDOFFLINE_RELEASE_TOKEN }}
+          SIGN_KEYSTORE_B64: ${{ secrets.DDOFFLINE_SIGNING_KEYSTORE_B64 }}
+          SIGN_KEYSTORE_PASSWORD: ${{ secrets.DDOFFLINE_SIGNING_KEYSTORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ secrets.DDOFFLINE_SIGNING_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ secrets.DDOFFLINE_SIGNING_KEY_PASSWORD }}
+          EXPECTED_SIGNER: ${{ vars.DDOFFLINE_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          case "$CHANNEL" in
+            stable) prefix=DDOFFLINE_STABLE ;;
+            preview) prefix=DDOFFLINE_PREVIEW ;;
+            tests) prefix=DDOFFLINE_TESTS ;;
+            *) echo "unknown channel" >&2; exit 2 ;;
+          esac
+          export "${prefix}_KEYSTORE_B64=$SIGN_KEYSTORE_B64"
+          export "${prefix}_KEYSTORE_PASSWORD=$SIGN_KEYSTORE_PASSWORD"
+          export "${prefix}_KEY_ALIAS=$SIGN_KEY_ALIAS"
+          export "${prefix}_KEY_PASSWORD=$SIGN_KEY_PASSWORD"
+          apk=$(jq -r .apk "$RUNNER_TEMP/out/build-meta.json")
+          mkdir -p "$RUNNER_TEMP/signed"
+          out="$RUNNER_TEMP/signed/DroidDeck-Offline-$TAG.apk"
+          args=(sign --channel "$CHANNEL" --apk-in "$apk" --apk-out "$out"
+                --commit "$COMMIT" --tag "$TAG" --pr "${PR:-0}")
+          if [ -n "${UPSTREAM_TAG:-}" ]; then args+=(--upstream-tag "$UPSTREAM_TAG"); fi
+          if [ -n "${VERSION:-}" ]; then args+=(--version "$VERSION"); fi
+          if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
+          if [ -n "${EXPECTED_SIGNER:-}" ]; then args+=(--expected-signer-sha256 "$EXPECTED_SIGNER"); fi
+          uv run --locked ddoffline "${args[@]}" > "$RUNNER_TEMP/signed/sign.json"
+          cat "$RUNNER_TEMP/signed/sign.json"
+      - name: Publish to the confirmed private target repository
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          TAG: ${{ matrix.tag }}
+          COMMIT: ${{ matrix.commit }}
+          UPSTREAM_TAG: ${{ matrix.upstream_tag }}
+          TITLE: ${{ matrix.title }}
+          VERSION: ${{ matrix.version }}
+          VERSION_CODE: ${{ matrix.version_code }}
+          PR: ${{ matrix.pr }}
+          DROIDDECK_OFFLINE_RELEASE_REPO: ${{ vars.DDOFFLINE_RELEASE_REPO }}
+          DROIDDECK_OFFLINE_RELEASE_CONFIRM: ${{ vars.DDOFFLINE_RELEASE_CONFIRM }}
+          DROIDDECK_OFFLINE_RELEASE_TOKEN: ${{ secrets.DDOFFLINE_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          signer=$(jq -r .signer_sha256 "$RUNNER_TEMP/signed/sign.json")
+          apk="$RUNNER_TEMP/signed/DroidDeck-Offline-$TAG.apk"
+          args=(
+            publish --channel "$CHANNEL" --apk "$apk" --tag "$TAG" --commit "$COMMIT"
+            --pr "${PR:-0}" --signer-sha256 "$signer" --out-dir "$RUNNER_TEMP/publish"
+          )
+          if [ -n "${UPSTREAM_TAG:-}" ]; then args+=(--upstream-tag "$UPSTREAM_TAG"); fi
+          if [ -n "${TITLE:-}" ]; then args+=(--title "$TITLE"); fi
+          if [ -n "${VERSION:-}" ]; then args+=(--version "$VERSION"); fi
+          if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
+          uv run --locked ddoffline "${args[@]}"
+      - name: Remove plaintext build outputs from the runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/work" "$RUNNER_TEMP/cache" "$RUNNER_TEMP/out" "$RUNNER_TEMP/signed" "$RUNNER_TEMP/publish"

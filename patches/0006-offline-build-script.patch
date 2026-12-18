@@ -1,0 +1,268 @@
+diff --git a/tools/build_local.sh b/tools/build_local.sh
+index 9c39be09e..f6e2e4b1c 100755
+--- a/tools/build_local.sh
++++ b/tools/build_local.sh
+@@ -56,8 +56,9 @@
+         exit 1
+     fi
+ done
+-if [[ -f "${repo_root}/tools/gamescope/release.env" \
+-        || -f "${repo_root}/tools/droiddeck-esync/release.env" ]] && ! command -v gh >/dev/null 2>&1; then
++if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" != true ]] \
++        && { [[ -f "${repo_root}/tools/gamescope/release.env" ]] || [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; } \
++        && ! command -v gh >/dev/null 2>&1; then
+     echo "GitHub CLI is required to download the pinned Gamescope and droiddeck-esync release assets." >&2
+     exit 1
+ fi
+@@ -138,6 +139,7 @@
+ ci_run=
+ ci_cache="${cache_dir}/ci-components"
+ reuse_ci_components() {
++    if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" == true ]]; then return 1; fi
+     [[ "${DROIDDECK_CI_COMPONENTS:-1}" == 1 ]] && command -v gh >/dev/null 2>&1 || return 1
+     # CI prepares with the pinned NDK, its own build image and PulseAudio source, and the system Vulkan headers.
+     . "${repo_root}/tools/ci/toolchains.env"
+@@ -260,13 +262,18 @@
+             x86_cross=1
+         fi
+         docker run --rm --platform "${x86_platform}" -e X86_CROSS="${x86_cross}" -e X86_PACKAGES="${x86_packages}" \
++            -e DROIDDECK_OFFLINE_BUILD="${DROIDDECK_OFFLINE_BUILD:-false}" \
+             -v "${repo_root}:/src" -v "${git_common}:${git_common}" -w /src "$DEBIAN_IMAGE" bash -c '
+                 set -euo pipefail
+-                printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
+-                apt-get -o Acquire::Check-Valid-Until=false update -qq
+-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $X86_PACKAGES >/dev/null
++                if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" != true ]]; then
++                    printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
++                    apt-get -o Acquire::Check-Valid-Until=false update -qq
++                    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $X86_PACKAGES >/dev/null
++                fi
+                 tools/linuxfs/build-x86-preloads.sh app/src/main/assets/linuxfs
+-                chown -R '"$(id -u):$(id -g)"' app/src/main/assets/linuxfs
++                if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" != true ]]; then
++                    chown -R '"$(id -u):$(id -g)"' app/src/main/assets/linuxfs
++                fi
+             '
+         mkdir -p "${x86_stage}"
+         cp -R "${linuxfs_dir}/x86_64" "${linuxfs_dir}/i386" "${x86_stage}/"
+@@ -304,8 +311,9 @@
+ 
+     if [[ -f "${repo_root}/tools/gamescope/release.env" ]]; then
+         . "${repo_root}/tools/gamescope/release.env"
++        gamescope_url="https://github.com/${GAMESCOPE_REPO:-${github_repo}}/releases/download/${GAMESCOPE_TAG}/gamescope.tzst"
+         gamescope_archive=$(cached "${GAMESCOPE_SHA256}" gamescope.tzst \
+-            bash -c 'gh release download "$0" -R "$1" -p gamescope.tzst -O "$out"' "${GAMESCOPE_TAG}" "${GAMESCOPE_REPO:-${github_repo}}")
++            bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "${gamescope_url}")
+         zstd -dc "${gamescope_archive}" | tar -xf - -C "${linuxfs_dir}"
+         test -f "${linuxfs_dir}/usr/local/bin/gamescope"
+     fi
+@@ -326,8 +334,9 @@
+     sync_assets="${repo_root}/app/src/main/assets/droiddeck-esync"
+     if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
+         . "${repo_root}/tools/droiddeck-esync/release.env"
++        sync_url="https://github.com/${SYNC_BUNDLE_REPO}/releases/download/${SYNC_BUNDLE_TAG}/${SYNC_BUNDLE_ASSET}"
+         sync_archive=$(cached "${SYNC_BUNDLE_SHA256}" "${SYNC_BUNDLE_ASSET}" \
+-            bash -c 'gh release download "$0" -R "$2" -p "$1" -O "$out"' "${SYNC_BUNDLE_TAG}" "${SYNC_BUNDLE_ASSET}" "${SYNC_BUNDLE_REPO}")
++            bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "${sync_url}")
+         rm -rf "${sync_assets}"
+         mkdir -p "${sync_assets}"
+         zstd -dc "${sync_archive}" | tar -xf - -C "${sync_assets}"
+@@ -427,8 +436,18 @@
+ if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
+     # Packs revoked after a bundle was published are dropped from local and CI-prepared bundles alike.
+     . "${repo_root}/tools/droiddeck-esync/release.env"
+-    sync_index=$(mktemp)
+-    gh release download "${SYNC_BUNDLE_TAG}" -R "${SYNC_BUNDLE_REPO}" -p index.json -O "${sync_index}" --clobber
++    sync_release_url="https://github.com/${SYNC_BUNDLE_REPO}/releases/download/${SYNC_BUNDLE_TAG}"
++    sync_index="${staging_dir}/sync-index.json"
++    sync_signature="${staging_dir}/sync-index.json.sig"
++    sync_key="${staging_dir}/sync-index-key.pub"
++    printf '%s\n' \
++        '-----BEGIN PUBLIC KEY-----' \
++        'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFyqZQAMh3g3nsEGLU+kBGVPBEkXr' \
++        'Dv5F3kPtuQ+FV1DkTCGmYUQ1LS9wJtHGt0Ht4wToHGGEp9yzDibYZ4/zhg==' \
++        '-----END PUBLIC KEY-----' > "${sync_key}"
++    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "${sync_index}" "${sync_release_url}/index.json"
++    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "${sync_signature}" "${sync_release_url}/index.json.sig"
++    openssl dgst -sha256 -verify "${sync_key}" -signature "${sync_signature}" "${sync_index}" >/dev/null
+     revoked=$(python3 -c 'import json, sys; print(" ".join(p["id"] for p in json.load(open(sys.argv[1]))["packs"] if p.get("revoked") is True))' "${sync_index}")
+     for id in ${revoked}; do
+         if [[ -e "${sync_assets}/packs/${id}.tzst" ]]; then
+@@ -436,5 +455,5 @@
+             rm -f "${sync_assets}/packs/${id}.tzst"
+         fi
+     done
+-    rm -f "${sync_index}"
++    rm -f "${sync_index}" "${sync_signature}" "${sync_key}"
+ fi
+@@ -557,10 +576,13 @@
+ python3 "${repo_root}/tools/ime/prepare.py" --packages "${cache_dir}/ime" --download --output "${linuxfs_dir}"
+ python3 tools/release/runtime_inputs.py record
+ ./gradlew "${gradle_task}" --console=plain -PndkVersion="${ndk_version}" ${gradle_rust_arg}
+-python3 tools/release/check_session_assets.py "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
+-python3 tools/release/runtime_inputs.py apk "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
++offline_build=${DROIDDECK_OFFLINE_BUILD:-false}
++apk_rel="app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
++[[ "${offline_build}" == true ]] && apk_rel="app/build/outputs/apk/${build_variant}/app-${build_variant}-unsigned.apk"
++python3 tools/release/check_session_assets.py "${apk_rel}"
++python3 tools/release/runtime_inputs.py apk "${apk_rel}"
+ 
+-apk="${repo_root}/app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
++apk="${repo_root}/${apk_rel}"
+ audio_check="${staging_dir}/audio-check"
+ mkdir -p "${audio_check}"
+ unzip -p "${apk}" assets/pulseaudio.tzst | zstd -dc | tar -xf - -C "${audio_check}"
+@@ -582,6 +604,13 @@
+ python3 tools/release/check_android_libraries.py "${apk}" --readelf "${readelf_path}" ${stores_check[@]+"${stores_check[@]}"}
+ git diff --exit-code -- app/src/main/rust/stores/Cargo.lock
+ 
++if [[ "${offline_build}" == true ]]; then
++    printf 'APK (unsigned offline build): %s\n' "${apk}"
++    printf 'SHA-256: '
++    shasum -a 256 "${apk}" | awk '{print $1}'
++    exit 0
++fi
++
+ build_tools=$(find "${sdk_dir}/build-tools" -mindepth 1 -maxdepth 1 -type d -print | sort -V | tail -1)
+ if [[ ! -x "${build_tools}/zipalign" || ! -x "${build_tools}/apksigner" ]]; then
+     echo "Android build-tools with zipalign/apksigner are required under ${sdk_dir}/build-tools." >&2
+diff --git a/tools/xbox/build-local.sh b/tools/xbox/build-local.sh
+--- a/tools/xbox/build-local.sh
++++ b/tools/xbox/build-local.sh
+@@ -1,6 +1,24 @@
+ #!/usr/bin/env bash
+ set -euo pipefail
+ repo=$(cd "$(dirname "$0")/../.." && pwd)
++if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" == true ]]; then
++    export PATH="/opt/rust/cargo/bin:${PATH}"
++    version=$(python3 -c 'import json;print(json.load(open("tools/xbox/backend.lock.json"))["rust"])')
++    export RUSTUP_TOOLCHAIN="${version}"
++    export XBOX_BUILD_DIR="${XBOX_BUILD_DIR:-${DROIDDECK_BUILD_CACHE:-${HOME}/.cache/droiddeck-build}/xbox-build}"
++    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XBOX_BUILD_DIR}/target}"
++    export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-aarch64-linux-gnu-gcc}"
++    export CXX_aarch64_unknown_linux_gnu="${CXX_aarch64_unknown_linux_gnu:-aarch64-linux-gnu-g++}"
++    export AR_aarch64_unknown_linux_gnu="${AR_aarch64_unknown_linux_gnu:-aarch64-linux-gnu-ar}"
++    export PKG_CONFIG_ALLOW_CROSS=1
++    export PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu="${PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu:-/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig}"
++    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-aarch64-linux-gnu-gcc}"
++    rustup target add aarch64-unknown-linux-gnu >/dev/null 2>&1 || true
++    git config --global --add safe.directory "*"
++    cd "${repo}"
++    bash tools/xbox/build.sh
++    exit 0
++fi
+ build='
+     export PATH=/work/cargo/bin:$PATH
+     if ! command -v rustup >/dev/null; then
+diff --git a/tools/comet/build-local.sh b/tools/comet/build-local.sh
+--- a/tools/comet/build-local.sh
++++ b/tools/comet/build-local.sh
+@@ -1,6 +1,16 @@
+ #!/usr/bin/env bash
+ set -euo pipefail
+ repo=$(cd "$(dirname "$0")/../.." && pwd)
++if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" == true ]]; then
++    export PATH="/opt/rust/cargo/bin:${PATH}"
++    export RUSTUP_TOOLCHAIN=1.90.0
++    export COMET_BUILD_DIR="${COMET_BUILD_DIR:-${DROIDDECK_BUILD_CACHE:-${HOME}/.cache/droiddeck-build}/comet-build}"
++    git config --global --add safe.directory "*"
++    rustup target add aarch64-unknown-linux-gnu >/dev/null 2>&1 || true
++    cd "${repo}"
++    bash tools/comet/build.sh
++    exit 0
++fi
+ . "$repo/tools/docker_platform.sh"
+ image=${DROIDDECK_BUILD_IMAGE}
+ platform=${DROIDDECK_DOCKER_PLATFORM}
+diff --git a/tools/lsfg-npu/build-local.sh b/tools/lsfg-npu/build-local.sh
+--- a/tools/lsfg-npu/build-local.sh
++++ b/tools/lsfg-npu/build-local.sh
+@@ -2,6 +2,14 @@
+ # The NPU library for tools/build_local.sh: build.sh in the local build image, with the compiler release.env names.
+ set -euo pipefail
+ repo=$(cd "$(dirname "$0")/../.." && pwd)
++if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" == true ]]; then
++    mkdir -p "$repo/app/build/prepared-assets/lsfg-npu"
++    export CLANG="${CLANG:-/opt/ubuntu-clang/usr/lib/llvm-18/bin/clang++}"
++    export LLD="${LLD:-/opt/ubuntu-clang/usr/lib/llvm-18/bin/ld.lld}"
++    cd "$repo"
++    bash tools/lsfg-npu/build.sh app/build/prepared-assets/lsfg-npu
++    exit 0
++fi
+ . "$repo/tools/docker_platform.sh"
+ mkdir -p "$repo/app/build/prepared-assets/lsfg-npu"
+ docker run --rm --platform "$DROIDDECK_DOCKER_PLATFORM" -v "$repo:/src" -w /src "$DROIDDECK_BUILD_IMAGE" bash -lc '
+diff --git a/tools/snapshot/build.sh b/tools/snapshot/build.sh
+--- a/tools/snapshot/build.sh
++++ b/tools/snapshot/build.sh
+@@ -27,7 +27,7 @@
+ 
+ mkdir -p "$out/usr/local/bin" "$out/usr/local/lib/droiddeck-snapshot"
+ 
+-"$cc" -O2 -Wall -Wextra -mbranch-protection=standard -o "$out/usr/local/bin/ddsnap" "$here/ddsnap.c"
++"$cc" -O2 -Wall -Wextra -mbranch-protection=standard -o "$out/usr/local/bin/ddsnap" "$here/ddsnap.c" -pthread -ldl
+ 
+ # The window system headers give the shim nothing but the names of a few types.
+ mkdir -p "$work/platform/X11/extensions" "$work/platform/xcb"
+diff --git a/tools/vr/build.sh b/tools/vr/build.sh
+--- a/tools/vr/build.sh
++++ b/tools/vr/build.sh
+@@ -51,11 +51,11 @@
+             -o build/vr/test_adaptive_pose tools/vr/tests/test_adaptive_pose.cpp
+         build/vr/test_adaptive_pose
+         c++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -pthread -Itools/vr/src \
+-            -o build/vr/test_optical_controller tools/vr/tests/test_optical_controller.cpp
++            -o build/vr/test_optical_controller tools/vr/tests/test_optical_controller.cpp -ldl
+         build/vr/test_optical_controller
+-        cc -shared -fPIC -O2 -Wall -Wextra -Werror \
++        cc -shared -fPIC -O2 -Wall -Wextra -Werror -pthread \
+             -o build/vr/libdroiddeck_vr_scheduling.so tools/vr/src/scheduling.c -ldl
+-        cc -O2 -Wall -Wextra -Werror -o build/vr/test_scheduling tools/vr/tests/test_scheduling.c
++        cc -O2 -Wall -Wextra -Werror -pthread -o build/vr/test_scheduling tools/vr/tests/test_scheduling.c
+         LD_PRELOAD="$PWD/build/vr/libdroiddeck_vr_scheduling.so" build/vr/test_scheduling
+         c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Itools/vr/src \
+             -o build/vr/test_joycon tools/vr/tests/test_joycon.cpp
+@@ -66,7 +66,7 @@
+         build/vr/make_hand_models build/vr/out/droiddeck/resources/rendermodels
+         mkdir -p build/vr/stub
+         aarch64-linux-gnu-g++ -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ -static-libgcc -pthread \
+-            -o build/vr/out/droiddeck/bin/linuxarm64/xr-display-mode tools/vr/src/xr_display_mode.cpp
++            -o build/vr/out/droiddeck/bin/linuxarm64/xr-display-mode tools/vr/src/xr_display_mode.cpp -ldl
+         aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-soname,libwayland-client.so.0 -Itools/vr/third_party/wayland \
+             -o build/vr/stub/libwayland-client.so tools/vr/src/wayland_client_stub.c
+         aarch64-linux-gnu-gcc -c -fPIC -O2 -Itools/vr/third_party/wayland -o build/vr/xdg-shell-protocol.o \
+@@ -81,7 +81,7 @@
+         aarch64-linux-gnu-g++ -std=c++17 -shared -fPIC -O2 -Wall -Wextra -Wno-missing-field-initializers -fvisibility=hidden -pthread \
+             -static-libstdc++ -static-libgcc -Wl,-z,defs -Wl,-z,nodelete -Ibuild/vr/include \
+             -o build/vr/out/layer/libVkLayer_droiddeck_vr.so build/vr/vk_layer.o tools/vr/src/wsi_capture.cpp -ldl
+-        aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-z,defs \
++        aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror -pthread -Wl,-z,defs \
+             -o build/vr/out/layer/libdroiddeck_vr_scheduling.so tools/vr/src/scheduling.c -ldl
+         aarch64-linux-gnu-strip --strip-unneeded build/vr/out/droiddeck/bin/linuxarm64/driver_droiddeck.so \
+             build/vr/out/layer/libVkLayer_droiddeck_vr.so build/vr/out/layer/libdroiddeck_vr_scheduling.so')
+diff --git a/tools/comet/build.sh b/tools/comet/build.sh
+--- a/tools/comet/build.sh
++++ b/tools/comet/build.sh
+@@ -13,7 +13,7 @@
+ git -C "$cache/source" apply "$repo/tools/comet/droiddeck.patch"
+ cd "$cache/source"
+ cargo build --locked --release --target aarch64-unknown-linux-gnu
+-install -m644 target/aarch64-unknown-linux-gnu/release/comet "$out/comet"
++install -m644 "${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/comet" "$out/comet"
+ zip="$cache/dummy-service.zip"
+ if ! echo "7fc5facd1fce4d516cd3ce527e7e4dbe0bfd17649cea805e8ea7c37d4ba58d9a  $zip" | sha256sum -c - >/dev/null 2>&1; then
+   curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$zip" https://github.com/imLinguin/comet/releases/download/v0.3.2/dummy-service.zip
+diff --git a/tools/packs/build.sh b/tools/packs/build.sh
+--- a/tools/packs/build.sh
++++ b/tools/packs/build.sh
+@@ -42,6 +42,10 @@
+ pack() {
+     local name=$1 src=$2
+     shift 2
++    if [[ "${DROIDDECK_OFFLINE_BUILD:-false}" == true && ( "$name" == "proot" || "$name" == "directaudio" ) && -f "$out/$name.tar.zst" ]]; then
++        echo "$name staged offline pack kept: $out/$name.tar.zst"
++        return 0
++    fi
+     for required in "$@"; do
+         [ -f "$src/$required" ] || { echo "$name pack: $src/$required is missing" >&2; exit 1; }
+     done

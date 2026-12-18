@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "upstream": {
+    "repo": "Droid-Deck/DroidDeck",
+    "catalog_url": "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-CI/main/catalog.json",
+    "tag": "0.8.0085",
+    "version": "0.8.0085",
+    "versionCode": 22,
+    "commit": "2934f5b96a007afd4184a5e9f746e4599c1a9ca9"
+  },
+  "rootfs": {
+    "id": "rootfs",
+    "name": "Linux runtime (Ubuntu 26.04 LTS)",
+    "version": "ubuntu-r1-rc7",
+    "url": "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/ubuntu-r1-rc7/ubuntu-r1-rc7.tar.zst",
+    "sha256": "f618a68126864707c08bae3e4f1dae49b9335730a39db3d146a746df218aa0a4",
+    "size": 308229918,
+    "catalog_url": "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json"
+  },
+  "proton": {
+    "id": "proton",
+    "name": "DroidDeck-Proton",
+    "version": "DroidDeck-Proton-11-19.1",
+    "tag": "DroidDeck-Proton-11-19.1",
+    "url": "https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-19.1/DroidDeck-Proton-11-19.1-aarch64.tar.gz",
+    "sha256": "7f5604dea29b6be430cf5b764985440cc76dd3406e666c65f21fbae28e19b879",
+    "size": 672737706,
+    "file_name": "DroidDeck-Proton-11-19.1-aarch64.tar.gz",
+    "dir": "DroidDeck-Proton-11-19.1"
+  },
+  "packs": {
+    "proot": {
+      "version": "pack-proot-7800e188363f2b99",
+      "url": "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/pack-proot-7800e188363f2b99/proot.tar.zst",
+      "sha256": "7800e188363f2b99485e8b9e4f68ea77eb65b088ca66b9e508a3a0938acea394",
+      "size": 99536
+    },
+    "directaudio": {
+      "version": "pack-directaudio-fd65f0c1e68234ca",
+      "url": "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/pack-directaudio-fd65f0c1e68234ca/directaudio.tar.zst",
+      "sha256": "fd65f0c1e68234cac18796cfd7d43dad46334988dad1eb20fc082952d83efa7e",
+      "size": 22574
+    }
+  },
+  "steam": {
+    "channel": "steamdeck_publicbeta",
+    "manifest_name": "steam_client_steamdeck_publicbeta_linuxarm64",
+    "version": "1793740892",
+    "manifest_url": "https://client-update.steamstatic.com/steam_client_steamdeck_publicbeta_linuxarm64",
+    "manifest_sha256": "92c6d255249c56a7cf8da810a886bb15a48147e3983385db2f490394ece4d6b5",
+    "cdn_urls": [
+      "https://client-update.fastly.steamstatic.com",
+      "https://client-update.akamai.steamstatic.com",
+      "https://client-update.steamstatic.com"
+    ],
+    "parts": [
+      {
+        "block": "bins_hardware_all",
+        "file": "bins_hardware_all.zip.e65a97a5ff9cc871c6eb6ce53f1b7d334ad534b6",
+        "sha256": "972b1c47706efcd9dc3bb668e9a17599d1b4300481e83697128defb97b0f5f54",
+        "size": 386536
+      },
+      {
+        "block": "bins_linuxarm64_linuxarm64",
+        "file": "bins_linuxarm64_linuxarm64.zip.31f9392f66ce63e6b291b34e445e9fe0ec37ef31",
+        "sha256": "142c5ef19e5779c242844c352b4cc39bc9668ae6a91a3c8f5453543e177c2477",
+        "size": 110580819
+      },
+      {
+        "block": "bins_sdk_linuxarm64_linuxarm64",
+        "file": "bins_sdk_linuxarm64_linuxarm64.zip.159108eb591451fb356691dc583d08ac4dfc7254",
+        "sha256": "84b2ed538dd8ae77b0be9e22f0001cbae789233e90e2b90c40278b96a24f7ecd",
+        "size": 16148732
+      },
+      {
+        "block": "codecs_linuxarm64_linuxarm64",
+        "file": "codecs_linuxarm64_linuxarm64.zip.53f9d355fbc58c16644f3c61ab1aeeb979059230",
+        "sha256": "30fa6e5ad583de624772a415f063ff9328c330864a83420bafd20dba8652756a",
+        "size": 11186876
+      },
+      {
+        "block": "public_all",
+        "file": "public_all.zip.d42bb278ed29446f3636f529f7f779a9bfa83a97",
+        "sha256": "0a2e5641b37e30084a457bd4e0d740f1e6c477ca779190fd6365b8f97041cb00",
+        "size": 32358864
+      },
+      {
+        "block": "resource_linuxarm64_linuxarm64",
+        "file": "resource_linuxarm64_linuxarm64.zip.6e5691ac5a1a55a554250468a98c3f8e454fea4a",
+        "sha256": "f78280db38d95a74096a00f7d2bc3061286db135e9e61bbf963eb65de39d66fc",
+        "size": 2371
+      },
+      {
+        "block": "resources_all",
+        "file": "resources_all.zip.641e9eb30f1b8d771a28818779c8cbcc79e4f04b",
+        "sha256": "711185e036f0b82efb2aa83341cfea3b2dfed511c532ae75b061b5e6d0a3d9c7",
+        "size": 4302726
+      },
+      {
+        "block": "resources_hidpi_all",
+        "file": "resources_hidpi_all.zip.a110d78e994c028dc1c412951e87a0c4e9c819f7",
+        "sha256": "5bdb97ec734f035c1d06a59b62980028b1b05b920c544ae3673b1a515d3d507e",
+        "size": 98371
+      },
+      {
+        "block": "resources_misc_all",
+        "file": "resources_misc_all.zip.99ed79ed868d732d8e9e9a45444b8f003191e3dd",
+        "sha256": "187e562403c7544af7162e08baf7677d030ad6f60947c2cdc7dcbcbf0a7a7fe6",
+        "size": 4317962
+      },
+      {
+        "block": "sdl3_linuxarm64_linuxarm64",
+        "file": "sdl3_linuxarm64_linuxarm64.zip.89a6126ff0b2c8db6d64092673446c614fe51a9c",
+        "sha256": "a29410f92c3b966e4449e6ff6dc3d469e09a06e8d25d9034e9ff9993b0e774ea",
+        "size": 9311607
+      },
+      {
+        "block": "steamui_websrc_all",
+        "file": "steamui_websrc_all.zip.237183570904ee679f566dd21174623396494e5c",
+        "sha256": "93104a3cc3a8604643019bf6fe54c716b984a94457d5c645b58bdf709256e271",
+        "size": 35817224
+      },
+      {
+        "block": "steamui_websrc_movies_all",
+        "file": "steamui_websrc_movies_all.zip.40e78cdda48e9a8a74baf614e0cdc7a6b96d26d1",
+        "sha256": "885a32533327f0fd5ea98e6c6f13552e965cab4852dad7ce9ccf3d929d726b5b",
+        "size": 10900690
+      },
+      {
+        "block": "steamui_websrc_sounds_all",
+        "file": "steamui_websrc_sounds_all.zip.74727ca40ef88c5012bb631488fd285418dce825",
+        "sha256": "c823bd39d234e7d9a5fdb5ec6605eae3f175e52bb847725e8826ff526a61641c",
+        "size": 4676203
+      },
+      {
+        "block": "strings_all",
+        "file": "strings_all.zip.93ea36a0c61c152f06f19f63d24b61ff80bcae40",
+        "sha256": "b0d2e3d669df3df77a005c2fad2f4e4e9f564d1b1a44ae15c3b5a0193330874e",
+        "size": 3995770
+      },
+      {
+        "block": "strings_en_all",
+        "file": "strings_en_all.zip.feda688b91f12c45b6e576c6ca63705793617543",
+        "sha256": "920283d1b37cd256b9f9bb48a81dea72da0cf7cca86cfefcb2313d9433713146",
+        "size": 114068
+      },
+      {
+        "block": "tenfoot_images_all",
+        "file": "tenfoot_images_all.zip.86419c7a56c12dd107b5e0d46f50c8a9b121f3cc",
+        "sha256": "990676bc29d01736477c6b571b5048258a6156284ef242503112fc68567cbf01",
+        "size": 6582204
+      },
+      {
+        "block": "webkit_linuxarm64_linuxarm64",
+        "file": "webkit_linuxarm64_linuxarm64.zip.994722727b7dc18a3ce4a919aacd31f7648dc01e",
+        "sha256": "230d9bddb88ba886cb63d915d29b920aa4c30f3322655036dee81290d27daeeb",
+        "size": 111394425
+      }
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local build outputs and caches must never enter the source repository.
+/out/
+/work/
+/cache/
+*.apk
+*.idsig
+*.aab
+*.p12
+*.jks
+*.keystore
+*.pfx
+*.pk8
+*.pem
+*.key
+
+# Environment and secrets
+.env
+.env.*
+local.properties
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

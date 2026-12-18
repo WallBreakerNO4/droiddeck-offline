@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "source_repo": "WallBreakerNO4/droiddeck-offline",
+  "channels": {
+    "stable": {
+      "package": "com.droiddeck.offline",
+      "tag_prefix": "offline-stable-",
+      "retention": null,
+      "signing_secret_prefix": "DDOFFLINE_STABLE",
+      "environment": "offline-stable",
+      "manual_approval": false
+    },
+    "preview": {
+      "package": "com.droiddeck.offline.preview",
+      "tag_prefix": "offline-preview-",
+      "retention": 7,
+      "signing_secret_prefix": "DDOFFLINE_PREVIEW",
+      "environment": "offline-preview",
+      "manual_approval": false
+    },
+    "tests": {
+      "package": "com.droiddeck.offline.tests",
+      "tag_prefix": "offline-tests-",
+      "retention": 3,
+      "signing_secret_prefix": "DDOFFLINE_TESTS",
+      "environment": "offline-tests",
+      "manual_approval": true
+    }
+  }
+}

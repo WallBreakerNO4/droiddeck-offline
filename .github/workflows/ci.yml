@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests and checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - name: Sync locked environment
+        run: uv sync --locked
+      - name: Lint
+        run: uv run --locked ruff check src tests
+      - name: Typecheck
+        run: uv run --locked mypy src tests
+      - name: Unit tests
+        run: uv run --locked pytest -q -m "not integration"
+
+  upstream-integration:
+    name: Upstream patch and installer integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - name: Sync locked environment
+        run: uv sync --locked
+      - name: Fetch pinned upstream commit outside the workspace
+        run: |
+          set -euo pipefail
+          upstream="$RUNNER_TEMP/upstream"
+          git init -q "$upstream"
+          git -C "$upstream" remote add origin https://github.com/Droid-Deck/DroidDeck.git
+          git -C "$upstream" fetch --no-tags --depth 1 origin 2934f5b96a007afd4184a5e9f746e4599c1a9ca9
+          git -C "$upstream" update-ref refs/heads/pinned FETCH_HEAD
+          git -C "$upstream" symbolic-ref HEAD refs/heads/pinned
+          echo "DDOFFLINE_UPSTREAM_LOCAL=$upstream" >> "$GITHUB_ENV"
+      - name: Integration tests
+        run: uv run --locked pytest -q -m integration tests/test_upstream_integration.py

@@ -1,0 +1,126 @@
+diff --git a/app/src/main/java/com/droiddeck/launcher/session/SteamClientPrefetch.kt b/app/src/main/java/com/droiddeck/launcher/session/SteamClientPrefetch.kt
+index 8f96cf7a4..c01b0229c 100644
+--- a/app/src/main/java/com/droiddeck/launcher/session/SteamClientPrefetch.kt
++++ b/app/src/main/java/com/droiddeck/launcher/session/SteamClientPrefetch.kt
+@@ -35,7 +35,7 @@ object SteamClientPrefetch {
+     fun installPending(context: Context): Boolean = SteamDownloadMonitor.clientInstallPending(LinuxRuntime.rootDir(context))
+ 
+     fun pending(context: Context): Boolean =
+-        installPending(context) || !File(LinuxRuntime.rootDir(context), CACHED).isFile
++        installPending(context) || (!com.droiddeck.launcher.BuildConfig.OFFLINE_BUILD && !File(LinuxRuntime.rootDir(context), CACHED).isFile)
+ 
+     /** Stops a running download so a session can take over; the script resumes the partial files. */
+     fun cancel() {
+@@ -70,6 +70,15 @@ object SteamClientPrefetch {
+         val root = LinuxRuntime.rootDir(context)
+         LinuxRuntime.writeAccounts(context)
+         SessionFiles.stage(context, root)
++        if (com.droiddeck.launcher.BuildConfig.OFFLINE_BUILD) {
++            val staged = runCatching { com.droiddeck.launcher.offline.OfflineBundle.prepareSteamAssets(context) }
++                .getOrElse { return it.message ?: it.javaClass.simpleName }
++            if (staged.isDirectory) Onboarding.report(Onboarding.Step.STEAM, label(-1), 10)
++            val problem = script(context, emptyList(), label, 10, 100)
++            if (problem == null) runCatching { com.droiddeck.launcher.offline.OfflineBundle.clearSteamAssets(context) }
++            else com.droiddeck.launcher.offline.OfflineBundle.invalidateSteamAssets(context)
++            return problem
++        }
+         val install = installPending(context)
+         val cacheProblem = script(context, listOf("--cache"), label, 0, if (install) 90 else 100)
+         if (cacheProblem == CANCELLED || !install) return cacheProblem
+@@ -77,10 +86,14 @@ object SteamClientPrefetch {
+     }
+ 
+     private fun script(context: Context, args: List<String>, label: (Int) -> String, from: Int, to: Int): String? {
++        val offline = if (com.droiddeck.launcher.BuildConfig.OFFLINE_BUILD) {
++            val dir = runCatching { com.droiddeck.launcher.offline.OfflineBundle.prepareSteamAssets(context) }.getOrNull()
++            if (dir != null) listOf("DD_OFFLINE_STEAM_DIR=" + dir.absolutePath) else emptyList()
++        } else emptyList()
+         val guest = listOf(
+             "/usr/bin/env", "-i", "HOME=/root", "USER=root", "PATH=/usr/local/bin:/usr/bin:/bin",
+-            "LANG=C.UTF-8", "XDG_DATA_HOME=/root/.local/share", "/usr/local/bin/droiddeck-steam-install",
+-        ) + args
++            "LANG=C.UTF-8", "XDG_DATA_HOME=/root/.local/share",
++        ) + offline + listOf("/usr/local/bin/droiddeck-steam-install") + args
+         if (isCancelled()) return CANCELLED
+         val child = ProtonExtras.guestProcess(context, guest).start()
+         synchronized(lock) {
+diff --git a/tools/linuxfs/overlay/usr/local/bin/droiddeck-steam-install b/tools/linuxfs/overlay/usr/local/bin/droiddeck-steam-install
+index dc35a84dc..58b1c030c 100755
+--- a/tools/linuxfs/overlay/usr/local/bin/droiddeck-steam-install
++++ b/tools/linuxfs/overlay/usr/local/bin/droiddeck-steam-install
+@@ -16,6 +16,10 @@ case $wanted in
+     [ "$(cat "$channel_state" 2>/dev/null)" = "$stable_channel" ] && steam_channel=$stable_channel
+     ;;
+ esac
++if [ -n "${DD_OFFLINE_STEAM_DIR:-}" ] && [ -f "$DD_OFFLINE_STEAM_DIR/channel" ]; then
++  steam_channel=$(cat "$DD_OFFLINE_STEAM_DIR/channel")
++  pinned=1
++fi
+ if [ "${1:-}" = --channel ]; then
+   echo "$steam_channel"
+   exit 0
+@@ -122,6 +126,18 @@ progress() {
+ 
+ fetch() {
+   local url=$1 dest=$2 size=$3 sum=$4 part=$5 failures=0 bad=0 finished=0 before rc fd wait
++  if [ -n "${DD_OFFLINE_STEAM_DIR:-}" ]; then
++    local file=${url##*/} src
++    src=$DD_OFFLINE_STEAM_DIR/$file
++    [ -f "$src" ] || { echo "droiddeck-steam-install: missing offline Steam package $file" >&2; return 1; }
++    cp -f "$src" "$dest" || return 1
++    if ! echo "$sum  $dest" | sha256sum -c --quiet 2>/dev/null; then
++      rm -f "$dest"
++      echo "droiddeck-steam-install: offline Steam package $file does not match its checksum" >&2
++      return 1
++    fi
++    return 0
++  fi
+   while :; do
+     if [ -f "$dest" ] && { [ "$finished" = 1 ] || { [ "$size" -gt 0 ] && [ "$(size_of "$dest")" -ge "$size" ]; }; }; then
+       echo "$sum  $dest" | sha256sum -c --quiet 2>/dev/null && return 0
+@@ -159,6 +175,18 @@ fetch() {
+ # the shell here cannot open /dev/fd for process substitution from a background job.
+ fetch_one() {
+   local url=$1 dest=$2 size=$3 sum=$4 part=$5 failures=0 bad=0 finished=0 before rc http wait
++  if [ -n "${DD_OFFLINE_STEAM_DIR:-}" ]; then
++    local file=${url##*/} src
++    src=$DD_OFFLINE_STEAM_DIR/$file
++    [ -f "$src" ] || { echo "droiddeck-steam-install: missing offline Steam package $file" >&2; return 1; }
++    cp -f "$src" "$dest" || return 1
++    if ! echo "$sum  $dest" | sha256sum -c --quiet 2>/dev/null; then
++      rm -f "$dest"
++      echo "droiddeck-steam-install: offline Steam package $file does not match its checksum" >&2
++      return 1
++    fi
++    return 0
++  fi
+   while :; do
+     if [ -f "$dest" ] && { [ "$finished" = 1 ] || { [ "$size" -gt 0 ] && [ "$(size_of "$dest")" -ge "$size" ]; }; }; then
+       echo "$sum  $dest" | sha256sum -c --quiet 2>/dev/null && return 0
+@@ -309,6 +337,26 @@ fetch_manifest() {
+   local http
+   cdn=""
+   manifest_missing=""
++  if [ -n "${DD_OFFLINE_STEAM_DIR:-}" ]; then
++    if [ ! -f "$DD_OFFLINE_STEAM_DIR/$manifest" ]; then
++      echo "droiddeck-steam-install: missing offline manifest $manifest" >&2
++      return 1
++    fi
++    cp -f "$DD_OFFLINE_STEAM_DIR/$manifest" "$work/manifest" || return 1
++    cdn=offline
++    cdn_order=("offline")
++    version=$(awk -F'"' '$2 == "version" { print $4; exit }' "$work/manifest")
++    awk -F'"' '
++      /^\t"/ && NF >= 3 && $4 == "" { block = $2 }
++      $2 == "file" { file[block] = $4 }
++      $2 == "sha2" { sha[block] = $4 }
++      $2 == "size" { size[block] = $4 }
++      END { for (b in file) if (b ~ /_all$/ || b ~ /_linuxarm64_linuxarm64$/) print b, file[b], sha[b], size[b] + 0 }
++    ' "$work/manifest" | sort > "$work/parts"
++    [ -s "$work/parts" ] && return 0
++    echo "droiddeck-steam-install: no client components in offline manifest $manifest" >&2
++    return 1
++  fi
+   for candidate in $cdn_list; do
+     if http=$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-connrefused --retry-delay 3 \
+         -w '%{http_code}' "$candidate/$manifest" -o "$work/manifest"); then
