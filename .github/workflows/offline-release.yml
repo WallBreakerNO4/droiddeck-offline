@@ -2,25 +2,17 @@ name: Offline release watch
 
 on:
   schedule:
-    # Check the official stable and preview releases every 6 hours and publish new builds.
-    - cron: "0 */6 * * *"
+    # Check the official stable release once a day at 00:00 UTC (08:00 Beijing time) and publish new builds.
+    - cron: "0 0 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "publish builds, signs and publishes new releases; verify-only only builds, signs and verifies"
+        description: "publish builds, signs and publishes new official stable releases; verify-only only builds, signs and verifies"
         type: choice
         options:
           - verify-only
           - publish
         default: publish
-      stable:
-        description: "Build only the stable version pinned in config/pinned.json"
-        type: boolean
-        default: true
-      pr:
-        description: "Open DroidDeck pull request number to build as the isolated tests variant"
-        required: false
-        default: ""
 
 permissions: {}
 
@@ -54,20 +46,12 @@ jobs:
         id: plan
         env:
           MODE_INPUT: ${{ github.event.inputs.mode }}
-          PR_INPUT: ${{ github.event.inputs.pr }}
-          STABLE_INPUT: ${{ github.event.inputs.stable }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           args=(watch)
-          if [ -n "${PR_INPUT:-}" ]; then
-            [[ "$PR_INPUT" =~ ^[1-9][0-9]*$ ]] || { echo "invalid pr input" >&2; exit 2; }
-            args+=(--pr "$PR_INPUT")
-          elif [ "${STABLE_INPUT:-false}" = "true" ]; then
-            args+=(--stable)
-          fi
-          if [ "${MODE_INPUT:-publish}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then
+          if [ "${MODE_INPUT:-publish}" = "verify-only" ]; then
             printf '[]\n' > "$RUNNER_TEMP/releases.json"
             args+=(--releases-file "$RUNNER_TEMP/releases.json")
           fi
@@ -89,8 +73,7 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: write
-    # Channel environments hold optional isolated signing keys; tests can
-    # additionally require reviewers without affecting build steps.
+    # The stable environment holds optional isolated signing keys without affecting build steps.
     environment: ${{ matrix.environment }}
     concurrency:
       group: offline-publish
@@ -164,17 +147,15 @@ jobs:
           UPSTREAM_TAG: ${{ matrix.upstream_tag }}
           VERSION: ${{ matrix.version }}
           VERSION_CODE: ${{ matrix.version_code }}
-          PR: ${{ matrix.pr }}
         run: |
           set -euo pipefail
           args=(
             --channel "$CHANNEL" --package "$PACKAGE" --commit "$COMMIT" --tag "$TAG"
-            --pr "${PR:-0}" --work-dir "$RUNNER_TEMP/work" --cache-dir "$RUNNER_TEMP/cache" --out-dir "$RUNNER_TEMP/out"
+            --work-dir "$RUNNER_TEMP/work" --cache-dir "$RUNNER_TEMP/cache" --out-dir "$RUNNER_TEMP/out"
           )
           if [ -n "${UPSTREAM_TAG:-}" ]; then args+=(--upstream-tag "$UPSTREAM_TAG"); fi
           if [ -n "${VERSION:-}" ]; then args+=(--version "$VERSION"); fi
           if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
-          if [ "${PR:-0}" != "0" ]; then args+=(--ref "refs/pull/$PR/head"); fi
           bash scripts/run_isolated_build.sh "${args[@]}"
       - name: Remove the builder image after APK validation
         run: |
@@ -190,7 +171,6 @@ jobs:
           UPSTREAM_TAG: ${{ matrix.upstream_tag }}
           VERSION: ${{ matrix.version }}
           VERSION_CODE: ${{ matrix.version_code }}
-          PR: ${{ matrix.pr }}
           SIGN_KEYSTORE_B64: ${{ secrets.DDOFFLINE_SIGNING_KEYSTORE_B64 }}
           SIGN_KEYSTORE_PASSWORD: ${{ secrets.DDOFFLINE_SIGNING_KEYSTORE_PASSWORD }}
           SIGN_KEY_ALIAS: ${{ secrets.DDOFFLINE_SIGNING_KEY_ALIAS }}
@@ -198,12 +178,8 @@ jobs:
           EXPECTED_SIGNER: ${{ vars.DDOFFLINE_SIGNER_SHA256 }}
         run: |
           set -euo pipefail
-          case "$CHANNEL" in
-            stable) prefix=DDOFFLINE_STABLE ;;
-            preview) prefix=DDOFFLINE_PREVIEW ;;
-            tests) prefix=DDOFFLINE_TESTS ;;
-            *) echo "unknown channel" >&2; exit 2 ;;
-          esac
+          if [ "$CHANNEL" != "stable" ]; then echo "unknown channel" >&2; exit 2; fi
+          prefix=DDOFFLINE_STABLE
           export "${prefix}_KEYSTORE_B64=$SIGN_KEYSTORE_B64"
           export "${prefix}_KEYSTORE_PASSWORD=$SIGN_KEYSTORE_PASSWORD"
           export "${prefix}_KEY_ALIAS=$SIGN_KEY_ALIAS"
@@ -212,7 +188,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/signed"
           out="$RUNNER_TEMP/signed/DroidDeck-Offline-$TAG.apk"
           args=(sign --channel "$CHANNEL" --apk-in "$apk" --apk-out "$out"
-                --commit "$COMMIT" --tag "$TAG" --pr "${PR:-0}")
+                --commit "$COMMIT" --tag "$TAG")
           if [ -n "${UPSTREAM_TAG:-}" ]; then args+=(--upstream-tag "$UPSTREAM_TAG"); fi
           if [ -n "${VERSION:-}" ]; then args+=(--version "$VERSION"); fi
           if [ -n "${VERSION_CODE:-}" ] && [ "$VERSION_CODE" != "0" ]; then args+=(--version-code "$VERSION_CODE"); fi
@@ -238,7 +214,6 @@ jobs:
           UPSTREAM_TAG: ${{ matrix.upstream_tag }}
           VERSION: ${{ matrix.version }}
           VERSION_CODE: ${{ matrix.version_code }}
-          PR: ${{ matrix.pr }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -246,7 +221,7 @@ jobs:
           set -euo pipefail
           args=(
             publish --channel "$CHANNEL" --tag "$TAG" --commit "$COMMIT"
-            --pr "${PR:-0}" --out-dir "$RUNNER_TEMP/publish"
+            --out-dir "$RUNNER_TEMP/publish"
           )
           if [ "$SIGNING_MODE" = "signed" ]; then
             signer=$(jq -r .signer_sha256 "$RUNNER_TEMP/signed/sign.json")

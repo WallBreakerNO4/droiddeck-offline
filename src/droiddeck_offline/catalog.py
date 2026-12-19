@@ -1,23 +1,20 @@
-"""Official DroidDeck catalog parsing and watch/PR planning."""
+"""Official DroidDeck catalog parsing and stable watch planning."""
 
 from __future__ import annotations
 
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 
 from .errors import ConfigError
-from .models import Catalog, Channel, ChannelConfig, ManualPr, Pin, ReleaseRef, WatchAction
+from .models import Catalog, Channel, ChannelConfig, ReleaseRef, WatchAction
 
 __all__ = [
     "ExistingRelease",
     "parse_catalog",
     "parse_existing_release",
     "plan_watch",
-    "resolve_manual_pr",
-    "utc_day",
 ]
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -39,9 +36,7 @@ class ExistingRelease:
     commit: str | None = None
 
 
-def _release(raw: Any, name: str, *, allow_missing: bool = False) -> ReleaseRef | None:
-    if raw is None and allow_missing:
-        return None
+def _release(raw: Any, name: str) -> ReleaseRef:
     if not isinstance(raw, dict):
         raise ConfigError(f"catalog: {name} must be an object")
     commit = raw.get("commit")
@@ -79,37 +74,14 @@ def parse_catalog(text: str) -> Any:
     if raw.get("schema") != 1 or raw.get("sourceRepo") != "Droid-Deck/DroidDeck" or raw.get("ciRepo") != "Droid-Deck/DroidDeck-CI":
         raise ConfigError("catalog identity/schema mismatch")
     stable = _release(raw.get("stable"), "stable")
-    assert stable is not None
-    preview = _release(raw.get("preview"), "preview", allow_missing=True)
     generated = raw.get("generatedAt", 0)
     if isinstance(generated, bool) or not isinstance(generated, int) or generated < 0:
-        raise ConfigError("catalog: generatedAt must be a non-negative integer")
+        generated = 0
     main_code = raw.get("mainVersionCode", 0)
     if isinstance(main_code, bool) or not isinstance(main_code, int) or main_code < 0:
-        raise ConfigError("catalog: mainVersionCode must be a non-negative integer")
-    return Catalog(stable=stable, preview=preview, generated_at=generated, main_version_code=main_code)
-
-
-def resolve_manual_pr(number: int, api: Callable[[str], dict[str, Any]]) -> ManualPr:
-    if number <= 0 or number > 999_999_999:
-        raise ConfigError(f"invalid pull request number: {number}")
-    try:
-        data = api(f"repos/Droid-Deck/DroidDeck/pulls/{number}")
-    except Exception as exc:  # boundary failure is a config/release error
-        raise ConfigError(f"cannot resolve pull request #{number}: {exc}") from exc
-    if not isinstance(data, dict) or data.get("state") != "open":
-        raise ConfigError(f"pull request #{number} is not open")
-    head = data.get("head")
-    if not isinstance(head, dict):
-        raise ConfigError(f"pull request #{number} has no head")
-    commit = head.get("sha")
-    if not isinstance(commit, str) or not _HEX40.fullmatch(commit):
-        raise ConfigError(f"pull request #{number} has an invalid head SHA")
-    repo = ""
-    head_repo = head.get("repo")
-    if isinstance(head_repo, dict) and isinstance(head_repo.get("full_name"), str):
-        repo = head_repo["full_name"]
-    return ManualPr(number=number, commit=commit, title=str(data.get("title", "")), head_repo=repo)
+        main_code = 0
+    # Preview-related fields may be absent or malformed; only the official stable release is consumed.
+    return Catalog(stable=stable, preview=None, generated_at=generated, main_version_code=main_code)
 
 
 def parse_existing_release(raw: dict[str, Any]) -> ExistingRelease:
@@ -139,99 +111,29 @@ def _matches_commit(existing: ExistingRelease, commit: str) -> bool:
     return existing.short_commit is not None and commit.startswith(existing.short_commit)
 
 
-def _day(now: int) -> str:
-    return datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d")
-
-
-def utc_day(iso: str) -> int:
-    """Convert an ISO-8601 UTC timestamp to epoch seconds."""
-    if iso.endswith("Z"):
-        iso = iso[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(iso)
-    except ValueError as exc:
-        raise ConfigError(f"invalid UTC timestamp: {iso}") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return int(parsed.astimezone(timezone.utc).timestamp())
-
-
 def plan_watch(
     *,
-    catalog: Any,
-    pin: Pin,
+    catalog: Catalog,
     channels: dict[Channel, ChannelConfig],
     existing: list[dict[str, Any]],
-    now: int,
-    pr: ManualPr | None = None,
 ) -> list[WatchAction]:
     releases = [parse_existing_release(item) for item in existing]
-    actions: list[WatchAction] = []
-    today = _day(now)
-
-    if pr is not None:
-        already = any(r.channel is Channel.TESTS and _matches_commit(r, pr.commit) for r in releases)
-        if already:
-            return []
-        cfg = channels[Channel.TESTS]
-        version = f"pr-{pr.number}"
-        actions.append(
-            WatchAction(
-                channel=Channel.TESTS,
-                commit=pr.commit,
-                tag=f"{cfg.tag_prefix}pr{pr.number}-{pr.commit[:12]}",
-                package=cfg.package,
-                version=version,
-                version_code=catalog.main_version_code
-                or (catalog.preview.version_code if catalog.preview else catalog.stable.version_code),
-                pr=pr.number,
-                title=pr.title or f"PR #{pr.number}",
-                reason=f"manual pull request #{pr.number}",
-                upstream_tag=version,
-            )
-        )
-        return actions
-
-    if catalog.preview is not None:
-        preview = catalog.preview
-        already = any(r.channel is Channel.PREVIEW and _matches_commit(r, preview.commit) for r in releases)
-        already_today = any(r.channel is Channel.PREVIEW and r.date == today for r in releases)
-        if not already and not already_today:
-            cfg = channels[Channel.PREVIEW]
-            version = preview.version or preview.tag
-            actions.append(
-                WatchAction(
-                    channel=Channel.PREVIEW,
-                    commit=preview.commit,
-                    tag=f"{cfg.tag_prefix}{today}-{preview.commit[:12]}",
-                    package=cfg.package,
-                    version=version,
-                    version_code=preview.version_code,
-                    title=preview.title or f"Preview {preview.commit[:7]}",
-                    reason="new preview build",
-                    upstream_tag=preview.tag,
-                )
-            )
-
     stable = catalog.stable
     already = any(r.channel is Channel.STABLE and _matches_commit(r, stable.commit) for r in releases)
-    if not already:
-        cfg = channels[Channel.STABLE]
-        version = stable.version or stable.tag
-        actions.append(
-            WatchAction(
-                channel=Channel.STABLE,
-                commit=stable.commit,
-                tag=f"{cfg.tag_prefix}{version}-{stable.commit[:12]}",
-                package=cfg.package,
-                version=version,
-                version_code=stable.version_code,
-                title=stable.title or f"DroidDeck {version}",
-                reason="new stable release",
-                upstream_tag=stable.tag,
-            )
+    if already:
+        return []
+    cfg = channels[Channel.STABLE]
+    version = stable.version or stable.tag
+    return [
+        WatchAction(
+            channel=Channel.STABLE,
+            commit=stable.commit,
+            tag=f"{cfg.tag_prefix}{version}-{stable.commit[:12]}",
+            package=cfg.package,
+            version=version,
+            version_code=stable.version_code,
+            title=stable.title or f"DroidDeck {version}",
+            reason="new stable release",
+            upstream_tag=stable.tag,
         )
-    # Deterministic order: explicit PR first, then preview, then stable.
-    order = {Channel.TESTS: 0, Channel.PREVIEW: 1, Channel.STABLE: 2}
-    actions.sort(key=lambda action: order[action.channel])
-    return actions
+    ]

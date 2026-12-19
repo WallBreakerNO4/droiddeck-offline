@@ -115,14 +115,6 @@ class BuildMetadata:
 
 
 @dataclass(frozen=True)
-class ManualPr:
-    number: int
-    commit: str
-    title: str = ""
-    head_repo: str = "Droid-Deck/DroidDeck"
-
-
-@dataclass(frozen=True)
 class WatchAction:
     channel: Channel
     commit: str

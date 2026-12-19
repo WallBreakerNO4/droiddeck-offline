@@ -12,20 +12,23 @@ def _text(name: str) -> str:
 
 def test_schedule_publishes_automatically_and_manual_dispatch_defaults_to_publish() -> None:
     workflow = _text("offline-release.yml")
-    assert 'cron: "0 */6 * * *"' in workflow
+    assert 'cron: "0 0 * * *"' in workflow
     assert "workflow_dispatch:" in workflow
+    dispatch = workflow.split("  workflow_dispatch:\n", 1)[1].split("\npermissions:", 1)[0]
     assert re.search(
         r"mode:\n\s+description:.*\n\s+type: choice\n\s+options:\n\s+- verify-only\n\s+- publish\n\s+default: publish",
-        workflow,
+        dispatch,
     )
-    assert re.search(r"stable:\n\s+description:.*\n\s+type: boolean\n\s+default: true", workflow)
-    assert re.search(r"pr:\n\s+description:.*\n\s+required: false", workflow)
-    assert "args+=(--stable)" in workflow
-    assert "--pr" in workflow
+    assert re.search(r"\n      stable:\n", dispatch) is None
+    assert re.search(r"\n      pr:\n", dispatch) is None
     watch = workflow.split("\n  watch:\n", 1)[1].split("\n  publish:\n", 1)[0]
+    assert "args=(watch)" in watch
+    assert "args+=(--stable)" not in workflow
+    assert "--pr" not in workflow
+    assert "PR_INPUT" not in workflow and "STABLE_INPUT" not in workflow
     assert "args+=(--verified-file" not in watch
     assert "verification-state" not in workflow
-    assert 'if [ "${MODE_INPUT:-publish}" = "verify-only" ] && [ -z "${PR_INPUT:-}" ]; then' in watch
+    assert 'if [ "${MODE_INPUT:-publish}" = "verify-only" ]; then' in watch
     assert "args+=(--releases-file" in watch
     report = workflow.split("- name: Report verify-only result", 1)[1]
     assert "if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'verify-only'" in report.split("run:", 1)[0]
@@ -37,6 +40,18 @@ def test_schedule_publishes_automatically_and_manual_dispatch_defaults_to_publis
     assert "push origin" not in workflow
     assert "gh auth git-credential" not in workflow
     assert workflow.index("- name: Report verify-only result") < workflow.index("- name: Publish to the current repository")
+
+
+def test_release_workflow_only_plans_latest_stable_without_preview_or_pr_paths() -> None:
+    workflow = _text("offline-release.yml")
+    assert "preview" not in workflow.lower()
+    assert "tests" not in workflow.lower()
+    assert "refs/pull" not in workflow
+    assert "pull request" not in workflow.lower()
+    assert "DDOFFLINE_PREVIEW" not in workflow and "DDOFFLINE_TESTS" not in workflow
+    watch = workflow.split("\n  watch:\n", 1)[1].split("\n  publish:\n", 1)[0]
+    assert "ddoffline \"${args[@]}\"" in watch
+    assert "printf '[]\\n' > \"$RUNNER_TEMP/releases.json\"" in watch
 
 
 def test_workflows_avoid_artifact_caches_and_untrusted_pr_target() -> None:
@@ -119,8 +134,8 @@ def test_signing_is_optional_only_when_all_keys_are_absent() -> None:
     sign = sign.split("- name: Publish to the current repository", 1)[0]
     assert "if: github.ref_name == github.event.repository.default_branch && steps.signing.outputs.mode == 'signed'" in sign
     assert "secrets.DDOFFLINE_SIGNING_KEYSTORE_B64" in sign
-    for prefix in ("DDOFFLINE_STABLE", "DDOFFLINE_PREVIEW", "DDOFFLINE_TESTS"):
-        assert prefix in sign
+    assert "DDOFFLINE_STABLE" in sign
+    assert "DDOFFLINE_PREVIEW" not in sign and "DDOFFLINE_TESTS" not in sign
     assert "GH_TOKEN" not in sign and "GITHUB_TOKEN" not in sign
     publish = text.split("- name: Publish to the current repository", 1)[1]
     assert '--apk "$apk" --allow-unsigned' in publish
@@ -157,6 +172,7 @@ def test_release_workflow_passes_planned_metadata_to_build_sign_and_publish() ->
     publish = text.split("- name: Publish to the current repository", 1)[1]
     assert "UPSTREAM_TAG: ${{ matrix.upstream_tag }}" in publish
     assert "--upstream-tag" in publish and "--version-code" in publish
+    assert "PR:" not in build and "PR:" not in sign and "PR:" not in publish
     script = (ROOT / "scripts" / "run_isolated_build.sh").read_text(encoding="utf-8")
     assert "--upstream-tag" in script
 
@@ -174,24 +190,34 @@ def test_release_workflow_pins_trusted_default_branch_and_does_not_run_upstream_
     assert "uv run --locked ddoffline" in sign
 
 
-def test_isolated_build_script_refuses_missing_builder_image_without_leaking_secrets(tmp_path: Path) -> None:
+def test_isolated_build_script_only_accepts_stable_without_pr_or_ref_entries(tmp_path: Path) -> None:
     script = ROOT / "scripts" / "run_isolated_build.sh"
     text = script.read_text(encoding="utf-8")
     assert "DDOFFLINE_BUILDER_IMAGE" in text
     assert "GH_TOKEN" not in text and "KEYSTORE" not in text and "PASSWORD" not in text
     assert "--network bridge" in text
-    result = subprocess.run(
-        [
-            "bash", str(script), "--channel", "tests", "--package", "com.droiddeck.offline.tests",
-            "--commit", "d" * 40, "--tag", "offline-tests-pr1-dddddddddddd",
-            "--work-dir", str(tmp_path / "w"), "--cache-dir", str(tmp_path / "c"), "--out-dir", str(tmp_path / "o"),
-        ],
-        env={"PATH": "/usr/bin:/bin", "DDOFFLINE_BUILDER_IMAGE": ""},
-        text=True,
-        capture_output=True,
-    )
+    assert "--pr" not in text and "--ref" not in text and "refs/pull" not in text
+    assert "only the stable channel is supported" in text
+    base = [
+        "bash", str(script), "--channel", "stable", "--package", "com.droiddeck.offline",
+        "--commit", "2934f5b96a007afd4184a5e9f746e4599c1a9ca9",
+        "--tag", "offline-stable-0.8.0085-2934f5b96a00",
+        "--work-dir", str(tmp_path / "w"), "--cache-dir", str(tmp_path / "c"), "--out-dir", str(tmp_path / "o"),
+    ]
+    env = {"PATH": "/usr/bin:/bin", "DDOFFLINE_BUILDER_IMAGE": ""}
+    result = subprocess.run(base, env=env, text=True, capture_output=True)
     assert result.returncode == 2
     assert "DDOFFLINE_BUILDER_IMAGE is not configured" in result.stderr
+    for channel in ("preview", "tests"):
+        rejected = list(base)
+        rejected[rejected.index("stable")] = channel
+        result = subprocess.run(rejected, env=env, text=True, capture_output=True)
+        assert result.returncode == 2
+        assert "only the stable channel is supported" in result.stderr
+    for option in (["--pr", "1"], ["--ref", "refs/pull/1/head"]):
+        result = subprocess.run([*base, *option], env=env, text=True, capture_output=True)
+        assert result.returncode == 2
+        assert "usage:" in result.stderr
 
 
 def test_channels_environment_names_match_workflow_settings() -> None:

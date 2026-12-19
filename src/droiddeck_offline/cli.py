@@ -10,23 +10,17 @@ import shlex
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .apk import find_build_tools, inspect_apk
 from .assets import stage_offline_bundle
 from .builder import BuildRequest, build_apk, build_env
-from .catalog import (
-    parse_catalog,
-    plan_watch,
-    resolve_manual_pr,
-    utc_day,
-)
+from .catalog import parse_catalog, plan_watch
 from .config import load_channels, load_pin
 from .errors import ConfigError, OfflineError, ReleaseError
 from .fetch import ResourceStore, fetch_resources
-from .models import BuildMetadata, Catalog, Channel, ChannelConfig, ManualPr, Pin, ReleaseRef
+from .models import BuildMetadata, Channel, ChannelConfig, Pin
 from .release import (
     ReleaseTarget,
     list_releases,
@@ -206,15 +200,17 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
-def _default_release_tag(cfg: ChannelConfig, channel: Channel, version: str, commit: str, pr: int) -> str:
-    if channel is Channel.STABLE:
-        return f"{cfg.tag_prefix}{version}-{commit[:12]}"
-    if channel is Channel.PREVIEW:
-        today = datetime.now(timezone.utc).strftime("%Y%m%d")
-        return f"{cfg.tag_prefix}{today}-{commit[:12]}"
-    if pr <= 0:
-        raise ConfigError("tests builds require --pr")
-    return f"{cfg.tag_prefix}pr{pr}-{commit[:12]}"
+def _stable_channel(value: str) -> Channel:
+    channel = Channel(value)
+    if channel is not Channel.STABLE:
+        raise ConfigError(f"only the official stable channel is supported, got {value!r}")
+    return channel
+
+
+def _default_release_tag(cfg: ChannelConfig, channel: Channel, version: str, commit: str) -> str:
+    if channel is not Channel.STABLE:
+        raise ConfigError("only the official stable channel is supported")
+    return f"{cfg.tag_prefix}{version}-{commit[:12]}"
 
 
 def _build_metadata(
@@ -228,11 +224,12 @@ def _build_metadata(
     version_code: int,
     upstream_tag: str,
     tag: str | None,
-    pr: int,
 ) -> BuildMetadata:
+    if channel is not Channel.STABLE:
+        raise ConfigError("only the official stable channel is supported")
     if not _SHA40.fullmatch(commit):
         raise ConfigError(f"source commit must be a 40-char lowercase SHA: {commit!r}")
-    release_tag = tag or _default_release_tag(cfg, channel, version, commit, pr)
+    release_tag = tag or _default_release_tag(cfg, channel, version, commit)
     if not _SAFE_TAG.fullmatch(release_tag):
         raise ConfigError(f"invalid release tag: {release_tag!r}")
     return BuildMetadata(
@@ -243,23 +240,19 @@ def _build_metadata(
         version=version,
         version_code=version_code,
         upstream_tag=upstream_tag,
-        pr=pr,
     )
 
 
 def cmd_build(args: argparse.Namespace) -> int:
     root = project_root()
     pin, channels = _configs(root)
-    channel = Channel(args.channel)
+    channel = _stable_channel(args.channel)
     cfg = channels[channel]
     package = args.package or cfg.package
     commit = args.commit or pin.upstream.commit
     version = args.version or pin.upstream.version
     version_code = args.version_code if args.version_code is not None else pin.upstream.version_code
-    pr = args.pr or 0
-    upstream_tag = args.upstream_tag or (
-        f"pr-{pr}" if channel is Channel.TESTS and pr else (version if args.version or channel is Channel.STABLE else pin.upstream.tag)
-    )
+    upstream_tag = args.upstream_tag or version
     metadata = _build_metadata(
         pin,
         channel,
@@ -270,7 +263,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         version_code=version_code,
         upstream_tag=upstream_tag,
         tag=args.tag,
-        pr=pr,
     )
     work = _outside_repo(Path(args.work_dir), root, "work directory")
     cache = _outside_repo(Path(args.cache_dir) if args.cache_dir else default_cache_dir(), root, "cache directory")
@@ -291,7 +283,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         tag=metadata.tag,
         version=metadata.version,
         version_code=metadata.version_code,
-        pr=pr,
+        pr=0,
         upstream_tag=metadata.upstream_tag,
     )
     if args.skip_build:
@@ -349,16 +341,13 @@ def cmd_build(args: argparse.Namespace) -> int:
 def cmd_stage(args: argparse.Namespace) -> int:
     root = project_root()
     pin, channels = _configs(root)
-    channel = Channel(args.channel)
+    channel = _stable_channel(args.channel)
     cfg = channels[channel]
     package = args.package or cfg.package
     commit = args.commit or pin.upstream.commit
     version = args.version or pin.upstream.version
     version_code = args.version_code if args.version_code is not None else pin.upstream.version_code
-    pr = args.pr or 0
-    upstream_tag = args.upstream_tag or (
-        f"pr-{pr}" if channel is Channel.TESTS and pr else (version if args.version or channel is Channel.STABLE else pin.upstream.tag)
-    )
+    upstream_tag = args.upstream_tag or version
     metadata = _build_metadata(
         pin,
         channel,
@@ -369,7 +358,6 @@ def cmd_stage(args: argparse.Namespace) -> int:
         version_code=version_code,
         upstream_tag=upstream_tag,
         tag=args.tag,
-        pr=pr,
     )
     tree = Path(args.source_tree).expanduser().resolve()
     if not (tree / "app" / "build.gradle").is_file():
@@ -404,7 +392,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
 def cmd_inspect(args: argparse.Namespace) -> int:
     root = project_root()
     pin, channels = _configs(root)
-    channel = Channel(args.channel)
+    channel = _stable_channel(args.channel)
     package = args.package or channels[channel].package
     report = inspect_apk(
         Path(args.apk).expanduser().resolve(),
@@ -419,7 +407,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         expected_commit=args.commit,
         expected_tag=args.tag,
         expected_upstream_tag=args.upstream_tag,
-        expected_pr=args.pr,
+        expected_pr=0,
     )
     print(
         json.dumps(
@@ -448,7 +436,7 @@ def _target() -> ReleaseTarget:
 def cmd_sign(args: argparse.Namespace) -> int:
     root = project_root()
     pin, channels = _configs(root)
-    channel = Channel(args.channel)
+    channel = _stable_channel(args.channel)
     cfg = channels[channel]
     package = args.package or cfg.package
     apk_in = Path(args.apk_in).expanduser().resolve()
@@ -465,7 +453,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
         expected_commit=args.commit,
         expected_tag=args.tag,
         expected_upstream_tag=args.upstream_tag,
-        expected_pr=args.pr,
+        expected_pr=0,
     )
     if before.signer_sha256:
         raise ReleaseError("input APK is already signed")
@@ -492,7 +480,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
         expected_commit=args.commit,
         expected_tag=args.tag,
         expected_upstream_tag=args.upstream_tag,
-        expected_pr=args.pr,
+        expected_pr=0,
     )
     print(
         json.dumps(
@@ -514,7 +502,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
 def cmd_publish(args: argparse.Namespace) -> int:
     root = project_root()
     pin, channels = _configs(root)
-    channel = Channel(args.channel)
+    channel = _stable_channel(args.channel)
     cfg = channels[channel]
     apk = Path(args.apk).expanduser().resolve()
     upstream_tag = args.upstream_tag or pin.upstream.tag
@@ -534,7 +522,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         expected_commit=args.commit,
         expected_tag=args.tag,
         expected_upstream_tag=upstream_tag,
-        expected_pr=args.pr or 0,
+        expected_pr=0,
     )
     target = _target()
     api = _gh_api(target.token)
@@ -551,7 +539,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         upstream_version=args.upstream_version or report.version_name,
         version=report.version_name,
         version_code=report.version_code,
-        pr=args.pr or 0,
+        pr=0,
         apk_sha256=report.apk_sha256,
         apk_size=report.apk_size,
         signer_sha256=signer,
@@ -616,45 +604,18 @@ def cmd_prune(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     root = project_root()
     pin, channels = _configs(root)
-    if args.stable and args.pr:
-        raise ConfigError("--stable and --pr are mutually exclusive")
-    if args.stable:
-        catalog = Catalog(
-            stable=ReleaseRef(
-                commit=pin.upstream.commit,
-                tag=pin.upstream.tag,
-                version=pin.upstream.version,
-                version_code=pin.upstream.version_code,
-                title=f"DroidDeck {pin.upstream.version}",
-            ),
-            preview=None,
-            generated_at=0,
-        )
-    else:
-        catalog = parse_catalog(_fetch_text(args.catalog_file or pin.upstream.catalog_url))
-    manual: ManualPr | None = None
+    catalog = parse_catalog(_fetch_text(args.catalog_file or pin.upstream.catalog_url))
     local = args.releases_file is not None
     if local:
         releases = json.loads(Path(args.releases_file).read_text(encoding="utf-8"))
         if not isinstance(releases, list):
             raise ConfigError("releases file must contain a JSON list")
-        existing = watch_release_entries(releases)
     else:
         target = _target()
         api = _gh_api(target.token)
         releases = list_releases(target.repo, api=api)
-        existing = watch_release_entries(releases)
-        if args.pr:
-            pr_data = api(f"repos/Droid-Deck/DroidDeck/pulls/{args.pr}")
-            if not isinstance(pr_data, dict) or pr_data.get("state") != "open":
-                raise ConfigError(f"pull request #{args.pr} is not open")
-            manual = resolve_manual_pr(args.pr, api=lambda path: pr_data)
-    if local and args.pr:
-        manual = ManualPr(number=args.pr, commit=args.pr_commit or "", title=f"PR #{args.pr}")
-        if len(manual.commit) != 40:
-            raise ConfigError("--pr-commit is required with --pr in local watch mode")
-    now = utc_day(args.now) if args.now else int(__import__("time").time())
-    actions = plan_watch(catalog=catalog, pin=pin, channels=channels, existing=existing, now=now, pr=manual)
+    existing = watch_release_entries(releases)
+    actions = plan_watch(catalog=catalog, channels=channels, existing=existing)
     print(
         json.dumps(
             [
@@ -667,7 +628,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     "upstream_tag": action.upstream_tag or action.version,
                     "upstream_version": action.version,
                     "version_code": action.version_code,
-                    "pr": action.pr,
                     "title": action.title,
                     "reason": action.reason,
                     "environment": channels[action.channel].environment,
@@ -701,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     export.set_defaults(func=cmd_export)
 
     build = sub.add_parser("build")
-    build.add_argument("--channel", choices=[c.value for c in Channel], default="stable")
+    build.add_argument("--channel", choices=[Channel.STABLE.value], default="stable")
     build.add_argument("--package")
     build.add_argument("--commit")
     build.add_argument("--ref")
@@ -710,7 +670,6 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--version-code", type=int)
     build.add_argument("--tag")
     build.add_argument("--upstream-tag")
-    build.add_argument("--pr", type=int, default=0)
     build.add_argument("--work-dir", required=True)
     build.add_argument("--cache-dir")
     build.add_argument("--out-dir")
@@ -723,19 +682,18 @@ def build_parser() -> argparse.ArgumentParser:
     stage = sub.add_parser("stage")
     stage.add_argument("--source-tree", required=True)
     stage.add_argument("--cache-dir")
-    stage.add_argument("--channel", choices=[c.value for c in Channel], default="stable")
+    stage.add_argument("--channel", choices=[Channel.STABLE.value], default="stable")
     stage.add_argument("--package")
     stage.add_argument("--commit")
     stage.add_argument("--tag")
     stage.add_argument("--upstream-tag")
     stage.add_argument("--version")
     stage.add_argument("--version-code", type=int)
-    stage.add_argument("--pr", type=int, default=0)
     stage.set_defaults(func=cmd_stage)
 
     inspect = sub.add_parser("inspect")
     inspect.add_argument("--apk", required=True)
-    inspect.add_argument("--channel", choices=[c.value for c in Channel], default="stable")
+    inspect.add_argument("--channel", choices=[Channel.STABLE.value], default="stable")
     inspect.add_argument("--package")
     inspect.add_argument("--signer-sha256")
     inspect.add_argument("--require-signed", action="store_true")
@@ -745,11 +703,10 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--upstream-tag")
     inspect.add_argument("--version")
     inspect.add_argument("--version-code", type=int)
-    inspect.add_argument("--pr", type=int, default=0)
     inspect.set_defaults(func=cmd_inspect)
 
     sign = sub.add_parser("sign")
-    sign.add_argument("--channel", choices=[c.value for c in Channel], required=True)
+    sign.add_argument("--channel", choices=[Channel.STABLE.value], required=True)
     sign.add_argument("--apk-in", required=True)
     sign.add_argument("--apk-out", required=True)
     sign.add_argument("--package")
@@ -761,11 +718,10 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("--upstream-tag")
     sign.add_argument("--version")
     sign.add_argument("--version-code", type=int)
-    sign.add_argument("--pr", type=int, default=0)
     sign.set_defaults(func=cmd_sign)
 
     publish = sub.add_parser("publish")
-    publish.add_argument("--channel", choices=[c.value for c in Channel], required=True)
+    publish.add_argument("--channel", choices=[Channel.STABLE.value], required=True)
     publish.add_argument("--apk", required=True)
     publish.add_argument("--tag", required=True)
     publish.add_argument("--title")
@@ -774,7 +730,6 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--upstream-version")
     publish.add_argument("--version")
     publish.add_argument("--version-code", type=int)
-    publish.add_argument("--pr", type=int, default=0)
     publish.add_argument("--signer-sha256")
     publish.add_argument("--allow-unsigned", action="store_true", help="publish a validated unsigned APK as a prerelease")
     publish.add_argument("--out-dir", required=True)
@@ -785,12 +740,8 @@ def build_parser() -> argparse.ArgumentParser:
     prune.set_defaults(func=cmd_prune)
 
     watch = sub.add_parser("watch")
-    watch.add_argument("--stable", action="store_true", help="plan only the stable build pinned in config/pinned.json")
-    watch.add_argument("--pr", type=int, default=0)
-    watch.add_argument("--now")
     watch.add_argument("--catalog-file")
     watch.add_argument("--releases-file")
-    watch.add_argument("--pr-commit")
     watch.set_defaults(func=cmd_watch)
     return parser
 

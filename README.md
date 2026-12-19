@@ -2,13 +2,13 @@
 
 # DroidDeck Offline
 
-把官方 DroidDeck 固定版本打成可重复构建的离线 APK：首次运行不依赖 DroidDeck 下载站，直接复用上游的初始化、安装与校验流程，从 APK 内安装 Linux rootfs、DroidDeck-Proton 和 ARM64 Steam 客户端必需包。Steam 自身仍可正常联网登录、更新与下载游戏；APK 不包含 Steam 账号数据，也不包含 KDE/桌面包。
+把官方 DroidDeck 稳定版打成可重复构建的离线 APK：首次运行不依赖 DroidDeck 下载站，直接复用上游的初始化、安装与校验流程，从 APK 内安装 Linux rootfs、DroidDeck-Proton 和 ARM64 Steam 客户端必需包。Steam 自身仍可正常联网登录、更新与下载游戏；APK 不包含 Steam 账号数据，也不包含 KDE/桌面包。
 
-本仓库只包含流水线、补丁、固定清单和测试；**不提交含 Steam 的产物、明文中间文件或凭据**。Release 目标固定为当前仓库，工作流只使用 `github.repository` 与内置 `github.token`，不需要跨仓库目标、确认变量或额外 PAT。工作流每 6 小时定时检查官方 `catalog.json` 跟进 stable 与每日最多一次的 preview，并自动构建、签名、发布到当前仓库 GitHub Releases；手动触发默认 `publish`，也可选择 `verify-only` 只构建、签名并验证；指定 PR 时手动构建 tests 变体。按实际 Release 去重，已验证但未发布的版本会补发。没有签名密钥时，经过完整校验的 unsigned APK 只作为明确标注的预发布交付，不冒充可安装正式包。
+本仓库只包含流水线、补丁、固定清单和测试；**不提交含 Steam 的产物、明文中间文件或凭据**。Release 目标固定为当前仓库，工作流只使用 `github.repository` 与内置 `github.token`，不需要跨仓库目标、确认变量或额外 PAT。工作流只跟踪官方 `catalog.json` 的最新正式 Stable，每天 UTC 00:00（北京时间 08:00）定时检查并自动构建、签名、发布到当前仓库 GitHub Releases；手动触发默认 `publish`，也可选择 `verify-only` 只构建、签名并验证。没有新正式版则跳过；不提供 Preview 或 PR 测试版构建入口，历史发布物保留。按实际 Release 去重，已验证但未发布的正式版会补发。没有签名密钥时，经过完整校验的 unsigned APK 只作为明确标注的预发布交付，不冒充可安装正式包。
 
 ## 固定版本与产物
 
-`config/pinned.json` 保存默认固定源（stable 基准）；实际构建时 `watch` 规划出的真实版本名、`versionCode`、上游 tag、发布 tag 和 commit SHA 会一并传入构建环境（`DROIDDECK_VERSION_NAME`、`DROIDDECK_VERSION_CODE`、`DROIDDECK_UPSTREAM_TAG`、`DROIDDECK_BUILD_TAG`、`DROIDDECK_SOURCE_COMMIT`），并写入离线清单、Gradle `versionName/versionCode`、APK 检查、签名预检和发布说明。`pinned.json` 中的固定资源（rootfs、Proton、两个 pack、Steam 清单与 17 个包）是 APK 内容校验的可信基准。
+`config/pinned.json` 保存默认固定源（stable 基准与固定资源）；自动和手动工作流以及 `ddoffline watch` 从官方 `catalog.json` 读取最新正式 Stable，不会只锁死 pinned 旧版；`catalog.json` 中缺失或损坏的 Preview 字段会被忽略，不影响 Stable。实际构建时 `watch` 规划出的真实版本名、`versionCode`、上游 tag、发布 tag 和 commit SHA 会一并传入构建环境（`DROIDDECK_VERSION_NAME`、`DROIDDECK_VERSION_CODE`、`DROIDDECK_UPSTREAM_TAG`、`DROIDDECK_BUILD_TAG`、`DROIDDECK_SOURCE_COMMIT`），并写入离线清单、Gradle `versionName/versionCode`、APK 检查、签名预检和发布说明。`pinned.json` 中的固定资源（rootfs、Proton、两个 pack、Steam 清单与 17 个包）是 APK 内容校验的可信基准。
 
 当前固定（见 [`config/pinned.json`](config/pinned.json) 与 [`config/channels.json`](config/channels.json)）：
 
@@ -21,13 +21,13 @@
 | Add-on packs | proot `7800e188...8acea394`，directaudio `fd65f0c1...83efa7e` |
 | 官方 APK 来源 | `Droid-Deck/DroidDeck-CI` 的 `catalog.json`（只读查询，不在本仓库发布） |
 
-三个独立变体（包名、签名密钥前缀、发布环境可按环境隔离）：
+当前只有 `stable` 是构建/发布通道；`config/channels.json` 保留三个通道的包名、历史 tag 前缀、签名 secret 前缀和保留策略，用于识别既有历史发布物、正式版去重和签名证书隔离。Preview 和 PR 测试版不再提供构建入口。
 
-| 通道 | 包名 | 触发 | 保留 |
+| 通道 | 包名 | 当前行为 | 保留 |
 | --- | --- | --- | --- |
-| `stable` | `com.droiddeck.offline` | 定时每 6 小时检查官方 stable，自动构建、签名并发布；手动默认 `publish`，可选 `verify-only` | 全部 |
-| `preview` | `com.droiddeck.offline.preview` | 定时每 6 小时检查官方 preview，UTC 每日最多 1 次，自动构建、签名并发布为预发布；手动 `stable=false` 且未指定 PR 时检查官方 catalog | 最新 7 个 |
-| `tests` | `com.droiddeck.offline.tests` | 手动指定开放 PR，默认 `publish` 为预发布，可选 `verify-only`，需人工审批 | 最新 3 个 |
+| `stable` | `com.droiddeck.offline` | 每天 UTC 00:00（北京时间 08:00）定时检查官方 `catalog.json` 最新 stable，自动构建、签名并发布；手动默认 `publish`，可选 `verify-only` | 全部 |
+| `preview` | `com.droiddeck.offline.preview` | 历史通道；不提供构建入口，仅保留历史发布物并按既有策略保留最新 7 个 | 最新 7 个 |
+| `tests` | `com.droiddeck.offline.tests` | 历史通道；不提供构建入口，仅保留历史发布物并按既有策略保留最新 3 个 | 最新 3 个 |
 
 ### 离线包内安装与恢复
 
@@ -47,7 +47,7 @@
 
 ```text
 config/pinned.json        固定上游版本、资源 URL/SHA-256/大小、Steam 清单块
-config/channels.json      三个通道的包名、环境名、签名 secret 前缀、保留数量
+config/channels.json      三个通道的包名、环境名、签名 secret 前缀、保留数量（含历史 preview/tests）
 patches/*.patch           针对上游源码的统一 diff（已按序应用到固定 commit）
 src/droiddeck_offline/    配置、Steam 清单解析、资源获取校验、源码导出/打补丁、
                           离线 assets 暂存、构建器封装、APK 检查、隔离签名、当前仓库发布、watch 规划、CLI
@@ -98,7 +98,7 @@ uv run --locked ddoffline build \
 uv run --locked ddoffline export --work-dir /tmp/ddoffline-src --force
 ```
 
-或对已有 APK 做离线内容与签名检查（`--commit/--tag/--version/--version-code/--upstream-tag/--pr` 应与该次规划一致；未传时按 `config/pinned.json` 的 stable 基准校验）：
+或对已有 APK 做离线内容与签名检查（`--commit/--tag/--version/--version-code/--upstream-tag` 应与该次规划一致；未传时按 `config/pinned.json` 的 stable 基准校验）：
 
 ```bash
 uv run --locked ddoffline inspect \
@@ -119,12 +119,12 @@ uv run --locked ddoffline inspect \
 
 `ddoffline inspect` 使用 Android build-tools 的 `aapt` 与 `apksigner`，并对照 `config/pinned.json` 的可信配置与规划元数据检查 ZIP 内容：
 
-- 包名/通道必须匹配规划与 `config/channels.json`：`com.droiddeck.offline` / `.preview` / `.tests`；
+- CLI 构建、签名、检查和发布入口只接受 `stable` 与包名 `com.droiddeck.offline`；`config/channels.json` 的三个通道配置仍保留用于历史发布物解析与签名隔离；
 - APK badging 的版本名、`versionCode` 必须等于规划值；离线清单中的 `build.upstreamTag/version/versionCode/commit/tag` 与 `upstream.*` 必须完全等于可信配置+规划元数据重建的清单，伪造、旧固定值或不一致的清单一律拒绝；
 - 对全部资源做流式读取并校验大小与 SHA-256：rootfs、Proton、Steam manifest 与 17 个包，以及 `assets/packs/{proot,directaudio}.tar.zst` 两个 pack；拒绝重复 ZIP 条目、缺失/额外离线资源、尺寸或摘要不符、损坏/CRC 错误的条目；
 - 禁止出现 `loginusers.vdf`、`ssfn*`、`userdata/`、`desktop-kde`、`kde-*`、`local.vdf`、`steam.pid`，以及 `.env`/`local.properties`/密钥文件；
 - 签名 APK 必须通过 `apksigner verify --min-sdk-version 26`，且只有一个预期 SHA-256 签名证书；
-- 同一完整检查在 `ddoffline sign` 加载签名密钥/签名前以及 `ddoffline publish` 创建 release 前都会强制执行，规划元数据通过 `--version/--version-code/--commit/--tag/--upstream-tag/--pr` 传入。
+- 同一完整检查在 `ddoffline sign` 加载签名密钥/签名前以及 `ddoffline publish` 创建 release 前都会强制执行，规划元数据通过 `--version/--version-code/--commit/--tag/--upstream-tag` 传入。
 
 ## 签名与当前仓库发布
 
@@ -137,7 +137,7 @@ uv run --locked ddoffline inspect \
 
 ### 可选正式签名与 unsigned 预发布
 
-三个环境 `offline-stable`、`offline-preview`、`offline-tests` 可以分别配置**不同**的签名 secret：
+当前构建/发布入口只使用 `offline-stable` 环境和稳定版签名 secret（历史 `offline-preview`/`offline-tests` 环境与发布物保留，但不用于新构建）：
 
 - `DDOFFLINE_SIGNING_KEYSTORE_B64`（PKCS12 base64）
 - `DDOFFLINE_SIGNING_KEYSTORE_PASSWORD`
@@ -146,22 +146,22 @@ uv run --locked ddoffline inspect \
 
 四项全部存在时，工作流执行原有正式签名流程：签名前检查 unsigned APK，使用隔离密钥完成 `zipalign`/`apksigner sign`，再要求 `apksigner verify` 和唯一预期证书通过，正式 stable 不作为预发布；签名步骤只在默认分支运行。四项全部缺失时，不跳过构建或检查，而是交付已通过可信清单、全部资源摘要、包名、版本和元数据校验的 **unsigned APK**；发布时 Release 强制为 prerelease、`latest=false`，标题、备注、`release-meta.json` 均明确标记 unsigned，且不提供直接安装指引。只配置部分密钥会失败，不会静默降级为 unsigned。
 
-`tests` 环境可单独启用 Required reviewers；构建容器始终不接收签名或发布凭据。发布模块分页检查既有 Release 的 `offline-signer:`，拒绝跨通道复用签名证书；发布 job 和本地发布入口均串行化，避免首发检查竞态。
+构建容器始终不接收签名或发布凭据。发布模块分页检查既有 Release 的 `offline-signer:`，拒绝跨通道复用签名证书；历史 preview/tests 发布物中的 signer 也参与隔离检查。发布 job 和本地发布入口均串行化，避免首发检查竞态。
 
 ### GitHub Actions 工作流
 
-- `schedule: cron "0 */6 * * *"` 每 6 小时检查官方 `catalog.json` 的 stable 与 preview，自动构建、签名并发布到当前仓库 Release。只按实际 Release 历史去重（stable 同一 commit 不重复发布；preview 同一 commit 不重复发布且 UTC 每日最多一次），不写回配置文件或自动提交仓库；已验证但未发布的版本会在后续运行中补发。
-- 手动 `workflow_dispatch` 默认 `mode=publish`，构建、签名并发布；选择 `mode=verify-only` 时只构建、签名和验证，不上传或创建 Release。默认只构建 `config/pinned.json` 固定的 stable；传入 `pr` 时只构建指定开放 PR 的 tests 变体；`stable=false` 且未指定 PR 时读取官方 `catalog.json` 规划 preview/stable。`watch` 与 `publish` 都只在默认分支运行，签名步骤额外受默认分支保护；`verify-only` 在配置签名密钥时同样执行签名校验。
-- `watch` 规划 deduplicated matrix，输出真实 `version/version_code/tag/commit/upstream_tag/pr`；发布运行按实际 Release 去重，因此已验证但未发布的版本会被补发。手动 `verify-only` 默认不因既有 Release 跳过构建验证（手动 PR 仍按提交去重）。
+- `schedule: cron "0 0 * * *"` 每天 UTC 00:00（北京时间 08:00）检查官方 `catalog.json` 的最新正式 Stable，忽略缺失或损坏的 Preview 字段，自动构建、签名并发布到当前仓库 Release。只按实际 Release 历史对正式版去重（同一 commit 不重复发布），没有新正式版则跳过；不写回配置文件或自动提交仓库。
+- 手动 `workflow_dispatch` 默认 `mode=publish`，构建、签名并发布；选择 `mode=verify-only` 时只构建、签名和验证，不上传或创建 Release。两种模式都从官方 `catalog.json` 读取最新正式 Stable，不再使用 `config/pinned.json` 锁死旧版；`verify-only` 以空发布历史规划最新稳定版以执行手动构建验证，`publish` 按实际 Release 去重并在无新正式版时跳过。不提供 preview 或 PR/tests 入口。`watch` 与 `publish` 都只在默认分支运行，签名步骤额外受默认分支保护；`verify-only` 在配置签名密钥时同样执行签名校验。
+- `watch` 只规划去重后的 stable matrix，输出真实 `version/version_code/tag/commit/upstream_tag`；发布运行按实际 Release 去重，因此已验证但未发布的正式版会被补发。手动 `verify-only` 默认不因既有 Release 跳过构建验证。
 - `publish` 先用本地构建的一次性 Docker 容器执行真实上游构建和 `ddoffline inspect`，只挂载只读仓库与临时 work/cache/out 目录，不传递 token、签名密钥或宿主 Docker socket。随后主机步骤只运行本仓库的签名/发布 CLI，不执行上游代码。
-- 发布前检查 APK、清单、规划元数据、签名状态和重复标签。发布后保留最新 7 个 preview、3 个 tests，stable 不自动删除，不相关标签不动。
+- 发布前检查 APK、清单、规划元数据、签名状态和重复标签。发布后正式 stable 不自动删除；历史 preview/tests 发布物仍按既有保留策略（最新 7 个 preview、3 个 tests）处理，不相关标签不动。
 - 工作流不使用 artifact/cache 中转或 `pull_request_target`；临时明文构建目录在结束时删除。`.gitignore` 与 `.dockerignore` 排除产物、中间目录、缓存和密钥文件。
 
 ## 已知限制与验收
 
 本地已验证：
 
-- `uv sync --locked`、`ruff`、`mypy`、全部单元测试通过（含非 root 工具链/profile、公开直下与摘要/签名校验、手动 PR 仅规划 tests 与空历史、全部 APK 资源流式校验与伪造/重复/损坏拒绝、发布串行化与分页历史回归）；
+- `uv sync --locked`、`ruff`、`mypy`、全部单元测试通过（含非 root 工具链/profile、公开直下与摘要/签名校验、仅规划最新正式 Stable 且忽略缺失/损坏 Preview、正式版去重与更新稳定版、手动 `publish`/`verify-only` 路径、全部 APK 资源流式校验与伪造/重复/损坏拒绝、发布串行化与分页历史回归）；
 - 6 个补丁可干净应用到固定稳定版 `2934f5b9...` 和当前上游 main 快照 `a2b00854...`；
 - 在真实上游源码上运行上游 `tools/tests/test_steam_install.py` 通过；
 - 补丁后的 `droiddeck-steam-install` 在禁用 `curl` 的离线测试中完成安装、标记跳过重装、坏包不写标记并可从 APK 重新展开修复；
@@ -172,11 +172,11 @@ uv run --locked ddoffline inspect \
 
 限制/缺口（按实际配置补齐）：
 
-- 完整 APK 构建继承上游重工具链（Docker、NDK、Rust/Go、MinGW 等）；Actions 每次从 `docker/Dockerfile.build` 构建本地镜像，因此首次运行需要较长构建时间和足够磁盘，但不创建或推送远端镜像。工作流会清理无关宿主工具与 Docker 构建缓存，并在 APK 校验后删除构建镜像；最终签名/检查所需的 Android build-tools 和 Java 会保留。本地完整构建已验证 stable 基准的 unsigned APK 及签名验证；preview/tests 变体的完整打包逻辑由单元与工作流测试覆盖，尚未逐通道实际打包，也未进行真机安装验收。
+- 完整 APK 构建继承上游重工具链（Docker、NDK、Rust/Go、MinGW 等）；Actions 每次从 `docker/Dockerfile.build` 构建本地镜像，因此首次运行需要较长构建时间和足够磁盘，但不创建或推送远端镜像。工作流会清理无关宿主工具与 Docker 构建缓存，并在 APK 校验后删除构建镜像；最终签名/检查所需的 Android build-tools 和 Java 会保留。本地完整构建已验证 stable 基准的 unsigned APK 及签名验证；当前仅提供正式版构建入口，历史 preview/tests 配置与发布物保留用于兼容识别，未进行真机安装验收。
 - 离线 Steam 包固定为 `steamdeck_publicbeta` build `1793740892`，暂时不随线上频道自动更新；更新需刷新 `config/pinned.json` 并重新验证。Steam 正常联网登录本身需要设备联网。
 - 不包含 Steam 账号、`userdata`、KDE/桌面或可选商店包；Steam 首次运行后仍会按既有机制联网更新客户端/游戏。
 - 首次运行需要约 6–8 GB 可用空间（APK 本地约 1.2 GB + 临时校验复制 + 解压后的 rootfs/Proton/Steam）。失败时保留上游的 `.new/.old` 恢复与标记语义。
-- 持久 stable 签名密钥仅保存在仓库外用户私有位置，并以 GitHub Actions environment secret 提供给 `offline-stable` 环境；`preview`/`tests` 尚未配置独立密钥，未配置签名密钥的通道只交付 unsigned 预发布，`verify-only` 不创建 Release。`offline-tests` 的人工审批也是可选的环境保护配置。签名完成不等于已完成真机安装验收。
+- 持久 stable 签名密钥仅保存在仓库外用户私有位置，并以 GitHub Actions environment secret 提供给 `offline-stable` 环境；未配置签名密钥时正式版只交付明确标注的 unsigned 预发布，`verify-only` 不创建 Release。历史 `offline-preview`/`offline-tests` 环境和发布物保留，但当前工作流不再使用它们构建新版本。签名完成不等于已完成真机安装验收。
 - 上游未来版本若改动补丁上下文，`ddoffline build` 会在打补丁阶段明确失败，需要更新 `patches/` 后重跑集成测试。
 
 ## 许可与来源
